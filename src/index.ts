@@ -16,3 +16,14 @@ export {
 } from "./parser/normalize.js";
 export * from "./parser/parseClub.js";
 export * from "./analysis/summary.js";
+export * from "./providers/types.js";
+export {
+  LocalFileProvider,
+  LOCAL_FILE_PROVIDER_INFO,
+  type LocalFileProviderOptions,
+} from "./providers/localFile.js";
+export { MockClubProvider, type MockClubProviderOptions } from "./providers/mock.js";
+export * from "./snapshots/snapshot.js";
+export * from "./snapshots/store.js";
+export * from "./snapshots/diff.js";
+export * from "./sync/sync.js";
