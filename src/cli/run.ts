@@ -3,6 +3,11 @@
  */
 import { parseArgs } from "node:util";
 import { summarizeClub } from "../analysis/summary.js";
+import { calculateChemistry } from "../chemistry/engine.js";
+import { FORMATIONS } from "../chemistry/formations.js";
+import { LineupFileError, parseLineupFile, resolveLineup } from "../chemistry/lineupFile.js";
+import { FC27_RULESET } from "../chemistry/rules.js";
+import { validateLineup, type LoanPolicy } from "../chemistry/validate.js";
 import { enrichPlayers } from "../enrichment/enrich.js";
 import { buildEnrichmentReport } from "../enrichment/report.js";
 import { MetadataCatalog, type LoadedDataset } from "../metadata/catalog.js";
@@ -13,6 +18,7 @@ import { compareSnapshots } from "../snapshots/diff.js";
 import { toSnapshotMeta } from "../snapshots/snapshot.js";
 import { DEFAULT_SNAPSHOT_DIR, SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
 import { computeSyncStatus, syncToStore } from "../sync/sync.js";
+import { CHEMISTRY_NOTE, formatChemistry, formatFormations } from "./chemistryReport.js";
 import {
   formatConflicts,
   formatCoverage,
@@ -59,6 +65,8 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club status [options]
        fc27-club metadata <dataset.json> [more...] [options]
        fc27-club enrich|coverage|unresolved|conflicts <snapshot> [options]
+       fc27-club formations [--json]
+       fc27-club chemistry <lineup.json> [options]
 
 Commands:
   report      Parse club export file(s) and print an import report. Saves nothing.
@@ -73,6 +81,8 @@ Commands:
   unresolved  List numeric codes in a snapshot with no verified mapping.
   conflicts   List owned-vs-reference differences, source conflicts and
               missing fields.
+  formations  List supported formations, slot IDs and verification status.
+  chemistry   Calculate chemistry for a lineup file against a snapshot.
 
 Multiple files are merged and de-duplicated by item ID.
 
@@ -88,11 +98,19 @@ Options:
                            only the owned-card data is reported.
   --limit <n|all>          (compare, enrich, unresolved, conflicts) Entries
                            listed per section (default 20).
+  --snapshot <ref>         (chemistry) Snapshot holding the lineup's cards
+                           (default "latest").
+  --manager-nation <id>    (chemistry) Manager nation ID; overrides the file.
+  --manager-league <id>    (chemistry) Manager league ID; overrides the file.
+  --no-manager             (chemistry) Ignore any manager in the file.
+  --loan-policy <p>        (chemistry) allow | disallow | allow-active
+                           (default from file, else allow-active).
   --json                   Print machine-readable JSON.
   -h, --help               Show this help.
 
 ${LIVE_SYNC_NOTE}
 ${METADATA_NOTE}
+${CHEMISTRY_NOTE}
 `;
 
 type Command =
@@ -105,7 +123,9 @@ type Command =
   | "enrich"
   | "coverage"
   | "unresolved"
-  | "conflicts";
+  | "conflicts"
+  | "formations"
+  | "chemistry";
 
 const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   report: ["expected-total", "diagnostics", "json"],
@@ -118,6 +138,16 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   coverage: ["store", "metadata", "json"],
   unresolved: ["store", "metadata", "limit", "json"],
   conflicts: ["store", "metadata", "limit", "json"],
+  formations: ["json"],
+  chemistry: [
+    "store",
+    "snapshot",
+    "manager-nation",
+    "manager-league",
+    "no-manager",
+    "loan-policy",
+    "json",
+  ],
 };
 
 function isCommand(value: string | undefined): value is Command {
@@ -139,6 +169,11 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         store: { type: "string" },
         limit: { type: "string" },
         metadata: { type: "string", multiple: true },
+        snapshot: { type: "string" },
+        "manager-nation": { type: "string" },
+        "manager-league": { type: "string" },
+        "no-manager": { type: "boolean" },
+        "loan-policy": { type: "string" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -195,6 +230,45 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         return await runStatus(store, json, io);
       case "metadata":
         return await runMetadata(args, json, io);
+      case "formations":
+        requireArgs(args, 0, "formations takes no arguments");
+        io.stdout(
+          json
+            ? JSON.stringify({ formations: FORMATIONS }, null, 2) + "\n"
+            : formatFormations(FORMATIONS),
+        );
+        return EXIT_OK;
+      case "chemistry": {
+        requireArgs(args, 1, "chemistry needs exactly one lineup file");
+        const loanPolicy = values["loan-policy"];
+        if (
+          loanPolicy !== undefined &&
+          !["allow", "disallow", "allow-active"].includes(loanPolicy)
+        ) {
+          throw new UsageError('--loan-policy must be "allow", "disallow" or "allow-active".');
+        }
+        if (
+          values["no-manager"] === true &&
+          (values["manager-nation"] !== undefined || values["manager-league"] !== undefined)
+        ) {
+          throw new UsageError(
+            "--no-manager cannot be combined with --manager-nation/--manager-league.",
+          );
+        }
+        return await runChemistry(
+          args[0] ?? "",
+          {
+            store,
+            json,
+            snapshotRef: values.snapshot ?? "latest",
+            managerNation: optionalCount(values["manager-nation"], "--manager-nation"),
+            managerLeague: optionalCount(values["manager-league"], "--manager-league"),
+            noManager: values["no-manager"] === true,
+            loanPolicy: loanPolicy as LoanPolicy | undefined,
+          },
+          io,
+        );
+      }
       case "enrich":
       case "coverage":
       case "unresolved":
@@ -435,6 +509,92 @@ async function runEnrichment(
       break;
   }
   return EXIT_OK;
+}
+
+// --- chemistry ------------------------------------------------------------------
+
+async function runChemistry(
+  file: string,
+  opts: {
+    store: SnapshotStore;
+    json: boolean;
+    snapshotRef: string;
+    managerNation: number | undefined;
+    managerLeague: number | undefined;
+    noManager: boolean;
+    loanPolicy: LoanPolicy | undefined;
+  },
+  io: CliIO,
+): Promise<number> {
+  let data: unknown;
+  try {
+    data = JSON.parse(await io.readFile(file)) as unknown;
+  } catch (err) {
+    io.stderr(`Cannot read lineup file ${file}: ${errorMessage(err)}\n`);
+    return EXIT_USAGE;
+  }
+  const snapshot = await opts.store.resolve(opts.snapshotRef);
+  let resolved;
+  try {
+    resolved = resolveLineup(parseLineupFile(data), snapshot.players);
+  } catch (err) {
+    if (err instanceof LineupFileError) {
+      io.stderr(`${err.message}\n`);
+      return EXIT_USAGE;
+    }
+    throw err;
+  }
+
+  const fileManager = resolved.manager;
+  const manager = opts.noManager
+    ? null
+    : opts.managerNation !== undefined || opts.managerLeague !== undefined
+      ? {
+          nationId: opts.managerNation ?? fileManager?.nationId ?? null,
+          leagueId: opts.managerLeague ?? fileManager?.leagueId ?? null,
+        }
+      : fileManager;
+  const now = (io.now ?? (() => new Date()))();
+  const validation = validateLineup(resolved.lineup, {
+    loanPolicy: opts.loanPolicy ?? resolved.loanPolicy,
+    nowEpochSeconds: Math.floor(now.getTime() / 1000),
+    missingItemIds: resolved.missingItemIds,
+  });
+  const result = calculateChemistry(resolved.lineup, {
+    ruleset: FC27_RULESET,
+    manager,
+    affiliations: resolved.affiliations,
+  });
+
+  if (opts.json) {
+    io.stdout(
+      JSON.stringify(
+        {
+          snapshotId: snapshot.id,
+          formation: resolved.lineup.formation,
+          ruleset: { id: FC27_RULESET.id, version: FC27_RULESET.version },
+          validation,
+          chemistry: result,
+          inGameParityVerified: false,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+  } else {
+    const owned = new Map(snapshot.players.map((p) => [p.itemId, p]));
+    io.stdout(
+      formatChemistry(
+        result,
+        validation,
+        resolved.lineup.formation,
+        FC27_RULESET,
+        owned,
+        snapshot.id,
+      ),
+    );
+  }
+  return validation.valid ? EXIT_OK : EXIT_IMPORT_ERRORS;
 }
 
 // --- argument helpers ----------------------------------------------------------

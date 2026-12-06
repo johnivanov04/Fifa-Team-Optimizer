@@ -20,7 +20,7 @@ screenshot recognition are not priorities.
 | 0     | Project foundation and club data parser | Complete                                |
 | 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked     |
 | 2     | Player metadata enrichment              | Engine complete; awaiting licensed data |
-| 3     | Chemistry calculation engine            |                                         |
+| 3     | Chemistry calculation engine            | Engine complete; awaiting in-game check |
 | 4     | Meta and positional scoring engine      |                                         |
 | 5     | Lineup optimization algorithm           |                                         |
 | 6     | Frontend and user experience            |                                         |
@@ -66,15 +66,22 @@ src/
   metadata/providers.ts  MetadataProvider contract, Local/Mock providers
   enrichment/enrich.ts   OwnedPlayer + catalog -> EnrichedPlayer (precedence rules)
   enrichment/report.ts   Coverage, unresolved codes, conflicts, missing fields
+  chemistry/types.ts     Formation, lineup, profile, ruleset and result types
+  chemistry/rules.ts     Versioned rulesets (FC27_RULESET) with per-rule evidence
+  chemistry/formations.ts Formation registry with verification status
+  chemistry/engine.ts    calculateChemistry: pure, deterministic scoring
+  chemistry/validate.ts  Lineup validity (separate from scoring), loan policy
+  chemistry/lineupFile.ts Lineup JSON schema; snapshot -> StartingLineup adapter
   cli/run.ts             CLI logic with injected I/O (testable)
   cli/report.ts          `report` rendering (pure)
   cli/syncReport.ts      `import`/`snapshots`/`compare`/`status` rendering (pure)
   cli/metadataReport.ts  `metadata`/`enrich`/`coverage`/`unresolved`/`conflicts` rendering
+  cli/chemistryReport.ts `formations`/`chemistry` rendering
   cli/main.ts            Process entry point (only file touching fs/stdout)
   index.ts               Public library API
-docs/                    Research notes (integration-, metadata-research.md)
+docs/                    Research notes (integration-, metadata-research.md, chemistry-rules.md)
 test/                    Vitest suites + synthetic fixture builders
-data/                    Local, git-ignored club exports, snapshots, metadata datasets
+data/                    Local, git-ignored club exports, snapshots, metadata datasets, lineups
 ```
 
 Data flow:
@@ -245,6 +252,44 @@ never added or removed. Market prices and match statistics are excluded from
   enforces this.
 - Tests assert that `data/` is ignored and has no tracked files.
 
+### Phase 3 decisions
+
+**Rules are data, with evidence.** `ChemistryRuleset` is versioned
+(`fc27` / `2026-12-05`). Every rule carries an evidence level (official /
+community / assumption) and a disputed flag. Details and sources are in
+`docs/chemistry-rules.md`.
+
+**The engine sees IDs only.** Input is `ChemistryCard`: item and asset ID,
+raw club/league/nation IDs, gender code, eligible positions, a declared
+profile and loan info. There are no names, providers or metadata imports;
+a test enforces the import boundary.
+
+**Classifications are declared, never inferred.** Standard / ICON / Hero /
+Hall of FUT / custom-boost / unknown. Unknown is calculated as standard, and
+the result is provisional. Rarity codes are never used.
+
+**Validity and scoring are separate.** `validateLineup` reports problems:
+
+- empty or unknown slots;
+- duplicate items, or two versions of one player;
+- loans under a policy (`allow` / `disallow` / `allow-active`);
+- missing items;
+- out-of-position players (a warning).
+
+`calculateChemistry` scores any lineup, including invalid ones.
+
+**Disputes are calculated, not hidden.** The manager rule is disputed. The
+engine uses `threshold-count` and also calculates `direct-point`. When they
+differ, both totals are reported and the result is provisional.
+
+**Formations carry verification status.** None is `verified`. Six are
+`disputed` because FC 27 community text contradicts earlier layouts. Lineup
+files may define an inline formation (`user-supplied`).
+
+**Affiliated clubs** link only through groups supplied with evidence in the
+lineup file. None are built in. Mixed-gender XIs with unmapped clubs are
+flagged.
+
 ### Phase 2 decisions
 
 **Three identity levels.** `PlayerMetadata` (assetId: the person),
@@ -311,12 +356,35 @@ node dist/cli/main.js enrich latest --metadata data/metadata/my-dataset.json
 node dist/cli/main.js coverage latest [--metadata <file>]
 node dist/cli/main.js unresolved latest     # which codes still need a verified mapping
 node dist/cli/main.js conflicts latest --metadata <file>
+
+# Phase 3: chemistry (lineup files reference owned item IDs; keep them in data/lineups/)
+node dist/cli/main.js formations
+node dist/cli/main.js chemistry data/lineups/my-xi.json [--snapshot latest] [--json]
+node dist/cli/main.js chemistry my-xi.json --manager-nation <id> --manager-league <id>
+```
+
+Lineup file (all fields except `formation` and `starters` are optional):
+
+```json
+{
+  "formation": "4-3-3",
+  "starters": [
+    { "slot": "GK", "itemId": 123 },
+    { "slot": "ST", "itemId": 456, "classification": "icon" }
+  ],
+  "substitutes": [789],
+  "manager": { "nationId": 14, "leagueId": 13 },
+  "defaultClassification": "standard",
+  "affiliatedClubs": [{ "clubIds": [1, 2], "evidence": "checked in-game" }],
+  "loanPolicy": "allow-active"
+}
 ```
 
 Live synchronization with EA is **not** implemented. No permitted integration
 is available to this application (see `docs/integration-research.md`).
 No metadata source is bundled or downloaded, and no code mapping is built in
-(see `docs/metadata-research.md`).
+(see `docs/metadata-research.md`). Chemistry results have not been validated
+in-game (see `docs/chemistry-rules.md`).
 
 ## Open questions
 
@@ -354,3 +422,7 @@ No metadata source is bundled or downloaded, and no code mapping is built in
    parser.
 9. **Evolutions.** How evolved cards are represented in the payload
    (`resourceId`, extra fields) is unknown until one appears in an export.
+10. **Chemistry rules.** See the disputes in `docs/chemistry-rules.md`:
+    the manager rule, ICON "every league" scope, special-card club
+    contributions, boosted campaign items and the slot layouts of six
+    formations. All are pending the in-game validation lineups A–E.
