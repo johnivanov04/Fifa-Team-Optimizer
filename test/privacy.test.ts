@@ -8,6 +8,11 @@ import { describe, expect, it } from "vitest";
 import { LocalFileProvider } from "../src/providers/localFile.js";
 import { createSnapshot } from "../src/snapshots/snapshot.js";
 import { DEFAULT_SNAPSHOT_DIR } from "../src/snapshots/store.js";
+import { enrichPlayers } from "../src/enrichment/enrich.js";
+import { buildEnrichmentReport } from "../src/enrichment/report.js";
+import { MetadataCatalog } from "../src/metadata/catalog.js";
+import { LocalMetadataProvider } from "../src/metadata/providers.js";
+import { cardMeta, datasetDoc, ownedCard, playerMeta } from "./fixtures/metadata.js";
 import { clubDoc, rawOutfielder } from "./fixtures/builders.js";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -90,6 +95,24 @@ describe("snapshots do not leak local paths", () => {
     });
     const serialized = JSON.stringify(snapshot);
     expect(snapshot.source.refs).toEqual(["club.json"]);
+    expect(serialized).not.toContain("someone");
+    expect(serialized).not.toContain("Documents");
+  });
+});
+
+describe("metadata provenance does not leak local paths", () => {
+  it("records only dataset basenames in enrichment output", async () => {
+    const path = ["", "Users", "someone", "Documents", "metadata", "my-dataset.json"].join(sep);
+    const doc = datasetDoc({ players: [playerMeta(1)], cards: [cardMeta(1)] });
+    const result = await new LocalMetadataProvider({
+      paths: [path],
+      readFile: () => Promise.resolve(JSON.stringify(doc)),
+    }).loadMetadata();
+    if (!result.ok) throw new Error(result.message);
+    const catalog = new MetadataCatalog(result.datasets);
+    const players = enrichPlayers([ownedCard(1)], catalog);
+    const serialized = JSON.stringify({ players, report: buildEnrichmentReport(players, catalog) });
+    expect(serialized).toContain("my-dataset.json");
     expect(serialized).not.toContain("someone");
     expect(serialized).not.toContain("Documents");
   });

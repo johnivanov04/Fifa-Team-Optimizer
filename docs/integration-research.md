@@ -1,6 +1,6 @@
 # Integration Research: Full-Club Synchronization
 
-_Researched 2026-12-01. Re-verify before acting on it: this area is changing quickly._
+_Researched 2026-12-01; updated 2026-12-05. Re-verify before acting on it: this area is changing quickly._
 
 ## Question
 
@@ -23,6 +23,19 @@ or screenshot recognition?
 The application therefore ships a provider architecture with **user-supplied
 local files** as the only working source, and a slot for an authorized provider
 once one exists.
+
+## Update 2026-12-05
+
+Reported by the user; these are first-hand project results, not web research.
+
+| Development                                                                                               | Consequence                                                                                                                                                                                                                                                                                |
+| --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| EA's standard **and** additional data access requests did not include Ultimate Team inventory.            | The DSAR route (Section 4) is **closed** as a club source. Open question 1 is answered: no.                                                                                                                                                                                                |
+| FUT.GG successfully synchronized the user's full club.                                                    | Confirms that partner whole-club sync works for FC 27. It does not give **us** access.                                                                                                                                                                                                     |
+| The user's FUT.GG shared-club URL opens without authentication; the public inventory spans 21 pages.      | Public reachability is **not** permission. Fetching those pages from code would be automated collection from a partner site, which is out of scope (and FUT.GG's terms are unverified: 403 to automated reads). The application does not fetch, parse or document scraping of these pages. |
+| The user contacted FUT.GG's parent company about authorized developer access, exports and data licensing. | This is now the **primary** path for both club sync and card metadata. Awaiting a response. No provider is built until an agreement defines the format and terms.                                                                                                                          |
+
+**Status:** live full-club synchronization remains **blocked** (Phase 1B).
 
 ## Evidence levels
 
@@ -109,13 +122,16 @@ Source: [EA User Agreement](https://tos.ea.com/legalapp/WEBTERMS/US/en/PC/), "La
   Privacy → "Download your EA data", delivered as **HTML**, usually within
   two hours. Fuller requests go through EA Help or the
   [privacy portal](https://www.ea.com/legal/privacy-portal).
-- **Whether the download includes Ultimate Team club inventory is
-  unknown.** No source addresses it.
+- **Update 2026-12-05:** the user's standard and additional data access
+  requests did **not** include Ultimate Team club inventory. This route
+  does not provide club data.
 - This is the one route that is clearly permitted, because it rests on the
   user's legal right to their own data. It is slow (manual and periodic), and
   its suitability depends entirely on its contents.
 
 ## 5. Licensed FC 27 player databases (Phase 2 input)
+
+Superseded by the fuller evaluation in [metadata-research.md](metadata-research.md).
 
 | Finding                                                                                                                                                                                                                                                                                       | Level    |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
@@ -134,29 +150,36 @@ then, keep raw IDs and consider a user-supplied mapping file.
    abstraction, with snapshots, completeness tracking and conservative
    diffing (a partial import never implies removals). Supports multi-file
    imports so overlapping exports merge correctly.
-2. **Ask the user to test the DSAR export once.** If it contains the club
-   inventory, add a `DsarExportProvider` that parses the HTML. This is the
-   only full-club route that is clearly permitted today.
+2. ~~Ask the user to test the DSAR export once.~~ **Done (2026-12-05):**
+   neither the standard nor the additional request included Ultimate Team
+   inventory. No `DsarExportProvider` will be built.
 3. **Contact EA** (Community API program) to register interest. There is no
    application process, so this is outreach only. Monitor the Pitch Notes and
    help page for changes.
-4. **Optionally contact one partner** (FUT.GG appears furthest along) about a
-   user-consented data-export arrangement. Treat it as a business and legal
-   question, not an engineering task.
+4. **Partner agreement (in progress).** FUT.GG's parent company has been
+   contacted about developer access, exports and data licensing. Awaiting a
+   response. Treat it as a business and legal question, not an engineering
+   task. Until an agreement exists, the public shared-club page must not be
+   collected automatically.
 5. **Do not build:** Web App automation, interception extensions, credential
    or cookie handling, partner scraping, or any imitation of the EA login
    flow.
 6. **Phase 2:** decide on a licensed (or user-supplied) metadata source before
-   decoding IDs.
+   decoding IDs. See [metadata-research.md](metadata-research.md).
 
 ## Open questions
 
-1. Does EA's "Download your EA data" export include Ultimate Team club items?
+1. ~~Does EA's "Download your EA data" export include Ultimate Team club
+   items?~~ No (user's standard and additional requests, 2026-12-05).
 2. Will EA open the Community API to more developers, and on what terms?
 3. Would any partner offer a user-consented export or data-sharing agreement?
-4. Does EA consider manually saved Web App responses for personal analysis
+   FUT.GG's parent company was contacted; response pending.
+4. Do FUT.GG's terms permit any reuse of shared-club pages (for example a
+   manual, user-initiated export)? Unverified: the terms page refused
+   automated reads.
+5. Does EA consider manually saved Web App responses for personal analysis
    acceptable under §2?
-5. Which FC Ultimate Team–specific rules on third-party tools are published on
+6. Which FC Ultimate Team–specific rules on third-party tools are published on
    help.ea.com? The site was unreachable during this research.
 
 ## Sources

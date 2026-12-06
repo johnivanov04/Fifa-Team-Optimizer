@@ -3,12 +3,24 @@
  */
 import { parseArgs } from "node:util";
 import { summarizeClub } from "../analysis/summary.js";
+import { enrichPlayers } from "../enrichment/enrich.js";
+import { buildEnrichmentReport } from "../enrichment/report.js";
+import { MetadataCatalog, type LoadedDataset } from "../metadata/catalog.js";
+import { LocalMetadataProvider } from "../metadata/providers.js";
 import { parseClubSources, type ClubSource } from "../parser/parseClub.js";
 import { LocalFileProvider } from "../providers/localFile.js";
 import { compareSnapshots } from "../snapshots/diff.js";
 import { toSnapshotMeta } from "../snapshots/snapshot.js";
 import { DEFAULT_SNAPSHOT_DIR, SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
 import { computeSyncStatus, syncToStore } from "../sync/sync.js";
+import {
+  formatConflicts,
+  formatCoverage,
+  formatDatasetSummary,
+  formatEnrichment,
+  formatUnresolved,
+  METADATA_NOTE,
+} from "./metadataReport.js";
 import { buildJsonReport, formatTextReport } from "./report.js";
 import {
   diffToJson,
@@ -45,6 +57,8 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club snapshots [options]
        fc27-club compare <base> <target> [options]
        fc27-club status [options]
+       fc27-club metadata <dataset.json> [more...] [options]
+       fc27-club enrich|coverage|unresolved|conflicts <snapshot> [options]
 
 Commands:
   report      Parse club export file(s) and print an import report. Saves nothing.
@@ -53,6 +67,12 @@ Commands:
   compare     Compare two snapshots. Refer to them by ID, unique ID prefix,
               "latest", or "latest-complete".
   status      Show synchronization status and import completeness.
+  metadata    Load and validate local metadata dataset file(s); print a summary.
+  enrich      Enrich a snapshot's cards with metadata from --metadata files.
+  coverage    Report metadata coverage for a snapshot.
+  unresolved  List numeric codes in a snapshot with no verified mapping.
+  conflicts   List owned-vs-reference differences, source conflicts and
+              missing fields.
 
 Multiple files are merged and de-duplicated by item ID.
 
@@ -61,16 +81,31 @@ Options:
                            should contain; enables completeness checking.
   --diagnostics <n|all>    (report) How many individual diagnostics to list
                            (default 25).
-  --store <dir>            (import, snapshots, compare, status) Snapshot
-                           directory (default ${DEFAULT_SNAPSHOT_DIR}).
-  --limit <n|all>          (compare) Cards listed per category (default 20).
+  --store <dir>            (all snapshot commands) Snapshot directory
+                           (default ${DEFAULT_SNAPSHOT_DIR}).
+  --metadata <file>        (enrich, coverage, unresolved, conflicts) Metadata
+                           dataset to use; repeat for several. Without it,
+                           only the owned-card data is reported.
+  --limit <n|all>          (compare, enrich, unresolved, conflicts) Entries
+                           listed per section (default 20).
   --json                   Print machine-readable JSON.
   -h, --help               Show this help.
 
 ${LIVE_SYNC_NOTE}
+${METADATA_NOTE}
 `;
 
-type Command = "report" | "import" | "snapshots" | "compare" | "status";
+type Command =
+  | "report"
+  | "import"
+  | "snapshots"
+  | "compare"
+  | "status"
+  | "metadata"
+  | "enrich"
+  | "coverage"
+  | "unresolved"
+  | "conflicts";
 
 const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   report: ["expected-total", "diagnostics", "json"],
@@ -78,6 +113,11 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   snapshots: ["store", "json"],
   compare: ["store", "limit", "json"],
   status: ["store", "json"],
+  metadata: ["json"],
+  enrich: ["store", "metadata", "limit", "json"],
+  coverage: ["store", "metadata", "json"],
+  unresolved: ["store", "metadata", "limit", "json"],
+  conflicts: ["store", "metadata", "limit", "json"],
 };
 
 function isCommand(value: string | undefined): value is Command {
@@ -98,6 +138,7 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         diagnostics: { type: "string" },
         store: { type: "string" },
         limit: { type: "string" },
+        metadata: { type: "string", multiple: true },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -152,6 +193,21 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
       case "status":
         requireArgs(args, 0, "status takes no arguments");
         return await runStatus(store, json, io);
+      case "metadata":
+        return await runMetadata(args, json, io);
+      case "enrich":
+      case "coverage":
+      case "unresolved":
+      case "conflicts": {
+        requireArgs(args, 1, `${command} needs exactly one snapshot reference`);
+        const limit = countOrAll(values.limit ?? "20", "--limit");
+        return await runEnrichment(
+          command,
+          args[0] ?? "",
+          { store, limit, json, metadata: values.metadata ?? [] },
+          io,
+        );
+      }
     }
   } catch (err) {
     if (err instanceof UsageError) {
@@ -264,6 +320,120 @@ async function runStatus(store: SnapshotStore, json: boolean, io: CliIO): Promis
       ? JSON.stringify({ ...status, liveSyncAvailable: false }, null, 2) + "\n"
       : formatSyncStatus(status, store.dir),
   );
+  return EXIT_OK;
+}
+
+// --- metadata / enrichment ----------------------------------------------------
+
+type CatalogLoad =
+  | { ok: true; loaded: readonly LoadedDataset[]; catalog: MetadataCatalog }
+  | { ok: false; exitCode: number };
+
+async function loadCatalog(paths: readonly string[], io: CliIO): Promise<CatalogLoad> {
+  if (paths.length === 0) return { ok: true, loaded: [], catalog: MetadataCatalog.empty() };
+  const result = await new LocalMetadataProvider({ paths, readFile: io.readFile }).loadMetadata();
+  if (!result.ok) {
+    const issues = result.issues.map((i) => `  ${i.path}: ${i.message}`);
+    io.stderr([result.message, ...issues].join("\n") + "\n");
+    return {
+      ok: false,
+      exitCode: result.code === "SOURCE_UNAVAILABLE" ? EXIT_USAGE : EXIT_IMPORT_ERRORS,
+    };
+  }
+  return { ok: true, loaded: result.datasets, catalog: new MetadataCatalog(result.datasets) };
+}
+
+async function runMetadata(files: readonly string[], json: boolean, io: CliIO): Promise<number> {
+  if (files.length === 0) throw new UsageError("No metadata files given.");
+  const load = await loadCatalog(files, io);
+  if (!load.ok) return load.exitCode;
+  const { loaded, catalog } = load;
+  io.stdout(
+    json
+      ? JSON.stringify(
+          {
+            datasets: loaded.map((l) => ({
+              ...l.ref,
+              provenance: l.dataset.provenance,
+              counts: {
+                players: l.dataset.players.length,
+                cards: l.dataset.cards.length,
+                formations: l.dataset.formations.length,
+              },
+            })),
+            combined: catalog.counts(),
+            verifiedCodeMappings: catalog.codes.sizes(),
+            conflicts: { records: catalog.recordConflicts(), codes: catalog.codeConflicts() },
+          },
+          null,
+          2,
+        ) + "\n"
+      : formatDatasetSummary(loaded, catalog),
+  );
+  return EXIT_OK;
+}
+
+async function runEnrichment(
+  command: "enrich" | "coverage" | "unresolved" | "conflicts",
+  ref: string,
+  opts: { store: SnapshotStore; limit: number; json: boolean; metadata: readonly string[] },
+  io: CliIO,
+): Promise<number> {
+  const snapshot = await opts.store.resolve(ref);
+  const load = await loadCatalog(opts.metadata, io);
+  if (!load.ok) return load.exitCode;
+  const players = enrichPlayers(snapshot.players, load.catalog);
+  const report = buildEnrichmentReport(players, load.catalog);
+
+  if (opts.json) {
+    const body =
+      command === "enrich"
+        ? { snapshotId: snapshot.id, report, players }
+        : command === "coverage"
+          ? {
+              snapshotId: snapshot.id,
+              ...report,
+              conflicts: undefined,
+              catalogConflicts: undefined,
+            }
+          : command === "unresolved"
+            ? {
+                snapshotId: snapshot.id,
+                datasets: report.datasets,
+                unresolved: Object.fromEntries(
+                  Object.entries(report.codes).map(([d, c]) => [d, c.unresolved]),
+                ),
+              }
+            : {
+                snapshotId: snapshot.id,
+                datasets: report.datasets,
+                conflicts: report.conflicts,
+                catalogConflicts: report.catalogConflicts,
+                missingFields: Object.fromEntries(
+                  Object.entries(report.fields).map(([f, c]) => [
+                    f,
+                    { missing: c.missing, reasons: c.missingReasons },
+                  ]),
+                ),
+              };
+    io.stdout(JSON.stringify(body, null, 2) + "\n");
+    return EXIT_OK;
+  }
+
+  switch (command) {
+    case "enrich":
+      io.stdout(formatEnrichment(players, report, snapshot.id, opts.limit));
+      break;
+    case "coverage":
+      io.stdout(formatCoverage(report, snapshot.id));
+      break;
+    case "unresolved":
+      io.stdout(formatUnresolved(report, snapshot.id, opts.limit));
+      break;
+    case "conflicts":
+      io.stdout(formatConflicts(report, snapshot.id, opts.limit));
+      break;
+  }
   return EXIT_OK;
 }
 

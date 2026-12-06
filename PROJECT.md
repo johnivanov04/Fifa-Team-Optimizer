@@ -15,17 +15,17 @@ screenshot recognition are not priorities.
 
 ## Roadmap
 
-| Phase | Scope                                   | Status                                 |
-| ----- | --------------------------------------- | -------------------------------------- |
-| 0     | Project foundation and club data parser | Complete                               |
-| 1     | Full-club synchronization               | Foundation complete; live sync blocked |
-| 2     | Player metadata enrichment              |                                        |
-| 3     | Chemistry calculation engine            |                                        |
-| 4     | Meta and positional scoring engine      |                                        |
-| 5     | Lineup optimization algorithm           |                                        |
-| 6     | Frontend and user experience            |                                        |
-| 7     | Budget-based transfer recommendations   |                                        |
-| 8     | Testing, deployment and release         |                                        |
+| Phase | Scope                                   | Status                                  |
+| ----- | --------------------------------------- | --------------------------------------- |
+| 0     | Project foundation and club data parser | Complete                                |
+| 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked     |
+| 2     | Player metadata enrichment              | Engine complete; awaiting licensed data |
+| 3     | Chemistry calculation engine            |                                         |
+| 4     | Meta and positional scoring engine      |                                         |
+| 5     | Lineup optimization algorithm           |                                         |
+| 6     | Frontend and user experience            |                                         |
+| 7     | Budget-based transfer recommendations   |                                         |
+| 8     | Testing, deployment and release         |                                         |
 
 ## Constraints
 
@@ -36,6 +36,9 @@ screenshot recognition are not priorities.
   interaction until permitted integration methods have been investigated
   (Phase 1 prerequisite).
 - Do not fabricate player information. Unknown means `null`, not a guess.
+- No numeric-code mapping without recorded evidence. No assumed offsets.
+- Publicly reachable data (e.g. a shared FUT.GG club page) is not licensed
+  data. It is never collected automatically.
 - Minimal dependencies. Runtime: `zod` only.
 
 ## Architecture
@@ -56,14 +59,22 @@ src/
   snapshots/store.ts     Immutable, atomic, owner-only file store
   snapshots/diff.ts      Snapshot comparison (added/removed/not seen/modified)
   sync/sync.ts           Run provider -> snapshot -> store; sync status
+  metadata/model.ts      PlayerMetadata, CardMetadata, code domains, provenance
+  metadata/schema.ts     Strict Zod validation for metadata dataset files
+  metadata/codes.ts      Code tables (built-in: empty), conflict-aware resolution
+  metadata/catalog.ts    Index over datasets by assetId/resourceId; ambiguity
+  metadata/providers.ts  MetadataProvider contract, Local/Mock providers
+  enrichment/enrich.ts   OwnedPlayer + catalog -> EnrichedPlayer (precedence rules)
+  enrichment/report.ts   Coverage, unresolved codes, conflicts, missing fields
   cli/run.ts             CLI logic with injected I/O (testable)
   cli/report.ts          `report` rendering (pure)
   cli/syncReport.ts      `import`/`snapshots`/`compare`/`status` rendering (pure)
+  cli/metadataReport.ts  `metadata`/`enrich`/`coverage`/`unresolved`/`conflicts` rendering
   cli/main.ts            Process entry point (only file touching fs/stdout)
   index.ts               Public library API
-docs/                    Research notes (integration-research.md)
+docs/                    Research notes (integration-, metadata-research.md)
 test/                    Vitest suites + synthetic fixture builders
-data/                    Local, git-ignored club exports and snapshots
+data/                    Local, git-ignored club exports, snapshots, metadata datasets
 ```
 
 Data flow:
@@ -86,6 +97,15 @@ ClubDataProvider.importClub()  (LocalFileProvider | MockClubProvider | future au
   --createSnapshot--> ClubSnapshot (outcome, completeness, players, hash)
   --SnapshotStore.save--> data/snapshots/<id>.json (atomic, immutable, 0600)
   --compareSnapshots / computeSyncStatus--> CLI
+```
+
+Phase 2 enrichment flow:
+
+```
+metadata dataset JSON --MetadataProvider (Local | Mock | future licensed)--> validated datasets + DatasetRef
+  --> MetadataCatalog (players by assetId, cards by resourceId, code tables; conflicts -> ambiguous)
+ClubSnapshot.players --enrichPlayers(catalog)--> EnrichedPlayer[] (owned record untouched)
+  --buildEnrichmentReport--> coverage / unresolved / conflicts --> CLI
 ```
 
 Layers depend only downward (`cli` → `sync` → `snapshots`/`providers` →
@@ -225,6 +245,52 @@ never added or removed. Market prices and match statistics are excluded from
   enforces this.
 - Tests assert that `data/` is ignored and has no tracked files.
 
+### Phase 2 decisions
+
+**Three identity levels.** `PlayerMetadata` (assetId: the person),
+`CardMetadata` (resourceId: one card version), and the `OwnedPlayer` item
+(possibly evolved). Matching uses these identifiers only, never names.
+
+**Owned card wins.** Reference data never overwrites anything the owned card
+carries. Differences become `conflicts`. A difference in a card-defining
+field (rating, positions, face attributes, PlayStyles, Roles) sets
+`modifiedFromReference`, which covers Evolutions, in-game updates and stale
+references alike. A club or nation difference is a conflict but not a
+modification.
+
+**Verified / inferred / missing.**
+
+- _Verified_: from player identity (assetId), the exact card version
+  (resourceId, with a matching assetId), or a code mapping with evidence.
+  Detailed attributes are verified only when the owned card matches its
+  reference.
+- _Inferred_: card-level values borrowed from the player's base card for a
+  special version, or a reference star/foot value that cannot be checked
+  because the owned code has no verified mapping.
+- _Missing_: everything else, with a reason. Detailed attributes are never
+  borrowed across versions and are withheld from modified cards.
+
+**Wrong matches and conflicts are not used.** A card record whose assetId
+contradicts the owned card is an `identity-mismatch`. Sources that disagree
+about a record or a code make it `ambiguous` / `conflicting-mappings`; no
+source silently wins.
+
+**Partial enrichment never rejects a card.** Missing metadata leaves fields
+`missing`. The owned record is returned unchanged.
+
+**Code tables.** Thirteen domains: nation, league, club, PlayStyle,
+PlayStyle+, Role, Role+, Role++, chemistry style, rarity, preferred foot,
+skill moves, weak foot. The built-in tables are empty because no mapping has
+been verified. Dataset mappings require `evidence` (source, method, date).
+An unknown code stays `unresolved`. A mapping for one code implies nothing
+about neighbouring codes.
+
+**Datasets.** One strict JSON file per dataset (unknown keys are errors),
+with mandatory provenance: source, licence, version and retrieval time.
+Each is content-hashed. Only file basenames are recorded. Loading is
+all-or-nothing per command. Enrichment is derived on demand and is not
+stored. Format: `docs/metadata-research.md`.
+
 ## Usage
 
 ```sh
@@ -238,27 +304,40 @@ node dist/cli/main.js import page1.json page2.json --expected-total <n>
 node dist/cli/main.js snapshots
 node dist/cli/main.js compare latest-complete latest
 node dist/cli/main.js status
+
+# Phase 2: metadata (datasets are local files; keep real ones in data/metadata/)
+node dist/cli/main.js metadata data/metadata/my-dataset.json
+node dist/cli/main.js enrich latest --metadata data/metadata/my-dataset.json
+node dist/cli/main.js coverage latest [--metadata <file>]
+node dist/cli/main.js unresolved latest     # which codes still need a verified mapping
+node dist/cli/main.js conflicts latest --metadata <file>
 ```
 
 Live synchronization with EA is **not** implemented. No permitted integration
 is available to this application (see `docs/integration-research.md`).
+No metadata source is bundled or downloaded, and no code mapping is built in
+(see `docs/metadata-research.md`).
 
 ## Open questions
 
 1. **Permitted sync method (live-sync blocker).** Researched in
    `docs/integration-research.md`. EA's FC Community API is closed to new
    partners. Approved partners expose no exports. Interception or automation
-   falls under EA User Agreement §2 / §7.C. Open lines: what EA's "Download
-   your EA data" export contains, EA outreach, and a partner data agreement.
+   falls under EA User Agreement §2 / §7.C. EA's data access requests
+   (standard and additional) did not include Ultimate Team inventory. FUT.GG
+   synced the user's club, and the shared-club page is public (21 pages),
+   but that is not permission to collect it. FUT.GG's parent company has
+   been contacted about access, exports and licensing; awaiting a reply.
 2. **Club endpoint pagination.** How does EA page the club (page size,
    ordering, a total-count header or field)? That decides how a "complete"
    import is detected without user-supplied totals.
 3. **Expected-total semantics.** Does the in-game club count include loan
    cards? It affects completeness status.
-4. **Code tables.** We need verified mappings for chemistry styles, PlayStyle
-   IDs, Role IDs, `rareflag` / `cardsubtypeid`, league / club / nation IDs and
-   gender. The source (an official asset file vs. community datasets) and its
-   licensing are undecided.
+4. **Code tables and metadata source.** Evaluated in
+   `docs/metadata-research.md`: no cleared source exists. The primary
+   candidate is a FUT.GG agreement (pending). In the meantime, the user can
+   verify small code tables (skill moves, weak foot, foot, chemistry styles)
+   by in-game observation. `gender` and `cardsubtypeid` have no domain yet.
 5. **Role++ encoding.** Role++ IDs sit in the 100s and Role+ IDs below 50.
    Is Role++ = Role ID + 100? Some special cards list 20+ Role++ entries and
    no Role+, possibly "++ in every role at every position". This needs
