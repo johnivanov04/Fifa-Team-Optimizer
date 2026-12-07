@@ -50,36 +50,38 @@ export function localSearch(p: CompiledProblem, c: HeuristicConstraints): Search
     return scoreSum / n + c.wc * chem - 100 * shortfall;
   };
 
-  // Seeds.
-  const groups: { key: "club" | "league" | "nation"; id: number }[] = [];
+  // Seeds, most promising first: the positional optimum, then one lineup built
+  // around each league / nation / club, largest groups first. Each seed is
+  // improved as soon as it is built, so a short deadline still yields a lineup.
+  const groups: { key: "club" | "league" | "nation"; id: number; size: number }[] = [];
   for (const key of ["league", "nation", "club"] as const) {
     const counts = new Map<number, number>();
     for (const card of p.cards)
       if (card[key] >= 0) counts.set(card[key], (counts.get(card[key]) ?? 0) + 1);
-    for (const [id, cnt] of counts) if (cnt >= 3) groups.push({ key, id });
+    for (const [id, size] of counts) if (size >= 3) groups.push({ key, id, size });
   }
-  const seeds: number[][] = [];
-  const seedFor = (bonus: (ci: number) => number) => {
-    const rows = p.slots.map((_, si) => {
-      const locked = c.positionLocks.get(si);
-      return locked === undefined ? (p.candidates[si] ?? []) : [locked];
-    });
-    const a = maxAssignmentWithRows(rows, (si, ci) => (p.score[ci]?.[si] ?? NaN) + bonus(ci));
-    if (a) seeds.push(a);
-  };
-  seedFor(() => 0);
-  for (const g of groups) {
-    if (Date.now() > c.deadline) break;
-    seedFor((ci) => (p.cards[ci]?.[g.key] === g.id ? 50 : 0));
-  }
+  groups.sort((a, b) => b.size - a.size || a.key.localeCompare(b.key) || a.id - b.id);
+  const rows = p.slots.map((_, si) => {
+    const locked = c.positionLocks.get(si);
+    return locked === undefined ? (p.candidates[si] ?? []) : [locked];
+  });
+  const seedFor = (bonus: (ci: number) => number): number[] | null =>
+    maxAssignmentWithRows(rows, (si, ci) => (p.score[ci]?.[si] ?? NaN) + bonus(ci));
+  const seedMakers: (() => number[] | null)[] = [
+    () => seedFor(() => 0),
+    ...groups.map((g) => () => seedFor((ci) => (p.cards[ci]?.[g.key] === g.id ? 50 : 0))),
+  ];
 
   let best: SearchSolution | null = null;
-  for (const seed of seeds) {
-    if (Date.now() > c.deadline) break;
+  for (const [index, make] of seedMakers.entries()) {
+    if (index > 0 && Date.now() > c.deadline) break; // always try the first seed
+    const seed = make();
+    if (!seed) continue;
     const a = [...seed];
     let current = soft(a);
     let improved = true;
-    while (improved && Date.now() <= c.deadline) {
+    let passes = 0;
+    while (improved && (passes++ === 0 || Date.now() <= c.deadline)) {
       improved = false;
       // Single-card replacements.
       for (let si = 0; si < n; si++) {

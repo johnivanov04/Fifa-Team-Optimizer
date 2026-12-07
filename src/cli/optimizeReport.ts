@@ -52,7 +52,14 @@ export function formatOptimization(
   owned: ReadonlyMap<number, OwnedPlayer>,
   explain: boolean,
 ): string {
-  const lines = [`Lineup optimization: ${STATUS[r.status]}`, ""];
+  const lines = [
+    `Lineup optimization: ${STATUS[r.status]}${r.cancelled ? " — CANCELLED" : ""}`,
+    `Solver: ${r.solver ?? "none"}` +
+      (r.upperBound !== null && r.gap !== null
+        ? `  ·  best possible objective ≤ ${r.upperBound.toFixed(3)} (gap ≤ ${r.gap.toFixed(3)})`
+        : ""),
+    "",
+  ];
   lines.push(
     `Pool: ${String(r.pool.usable)} of ${String(r.pool.total)} cards usable` +
       ` (excluded: ${String(r.pool.excludedLoans)} loans, ${String(r.pool.excludedUser)} by you, ${String(r.pool.excludedStrict)} undeclared in strict mode).`,
@@ -69,7 +76,9 @@ export function formatOptimization(
         ? `  bound ${s.upperBound.toFixed(3)} (gap ≤ ${(s.upperBound - s.bestObjective).toFixed(3)})`
         : "";
     lines.push(
-      `  ${s.formationId.padEnd(12)} ${s.status.padEnd(25)} ${s.termination.padEnd(10)} ${String(s.nodes).padStart(10)} nodes ${String(s.runtimeMs).padStart(7)} ms  candidates ${String(s.candidates)}${gap}`,
+      `  ${s.formationId.padEnd(12)} ${s.solver.padEnd(16)} ${s.status.padEnd(25)} ${s.termination.padEnd(10)} ${String(s.nodes).padStart(10)} nodes ${String(s.runtimeMs).padStart(7)} ms` +
+        `  first lineup ${s.firstFeasibleMs === null ? "–" : `${String(s.firstFeasibleMs)} ms`}  candidates ${String(s.candidates)}${gap}` +
+        (s.fallbackReason ? `  (fallback: ${s.fallbackReason})` : ""),
     );
   }
   lines.push(`Total runtime ${String(r.runtimeMs)} ms.`);

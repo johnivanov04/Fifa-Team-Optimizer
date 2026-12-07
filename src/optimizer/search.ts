@@ -227,6 +227,8 @@ export interface SearchOptions {
   readonly deadline: number; // epoch ms
   readonly maxNodes: number;
   readonly onProgress?: (nodes: number, incumbent: number | null) => void;
+  readonly signal?: AbortSignal;
+  readonly shouldStop?: () => boolean;
   /** A known feasible solution (satisfying every constraint) to start from. */
   readonly initial?: SearchSolution | null;
   /** Keep the best `keep` distinct lineups (by card set) in one pass (default 1). */
@@ -245,7 +247,7 @@ export interface SearchOutcome {
   /** Up to `keep` best distinct solutions, best first. */
   readonly solutions: readonly SearchSolution[];
   readonly nodes: number;
-  readonly termination: "completed" | "time-limit" | "node-limit";
+  readonly termination: "completed" | "time-limit" | "node-limit" | "cancelled";
   /** Upper bound on any solution not yet found (≥ best when incomplete). */
   readonly upperBound: number | null;
 }
@@ -755,6 +757,11 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
         termination = "time-limit";
         return;
       }
+      if (o.signal?.aborted === true || o.shouldStop?.() === true) {
+        ctl.stopped = true;
+        termination = "cancelled";
+        return;
+      }
       o.onProgress?.(nodes, top[0]?.sol.objective ?? null);
     }
     if (nodes > o.maxNodes) {
@@ -857,7 +864,8 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
       // and a strictly better objective, so this branch can be skipped.
       let dominated = false;
       const sHere = p.score[ci]?.[si] ?? 0;
-      for (let e = 0; e < depth && !dominated; e++) {
+      // A position-locked card must stay in its slot, so it is never swapped.
+      for (let e = 0; e < depth && !dominated && !o.positionLocks.has(si); e++) {
         const se = order[e] ?? 0;
         if (o.positionLocks.has(se)) continue;
         const ce = assigned[e] ?? 0;

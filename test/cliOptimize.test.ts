@@ -163,6 +163,36 @@ describe("CLI optimize", () => {
     });
   });
 
+  it("runs with --solver highs and auto, reporting the solver used", async () => {
+    await withStore(async (run, store) => {
+      const h = JSON.parse(
+        (await run("optimize", "--solver", "highs", "--json", "--count", "2", ...store)).stdout,
+      ) as {
+        status: string;
+        solver: string;
+        gap: number;
+        lineups: { objective: number; optimality: string }[];
+      };
+      const b = JSON.parse(
+        (await run("optimize", "--solver", "branch-and-bound", "--json", "--count", "2", ...store))
+          .stdout,
+      ) as {
+        solver: string;
+        lineups: { objective: number }[];
+      };
+      expect(h.status).toBe("optimal");
+      expect(h.solver).toBe("highs");
+      expect(b.solver).toBe("branch-and-bound");
+      h.lineups.forEach((l, i) => {
+        expect(l.objective).toBeCloseTo(b.lineups[i]?.objective ?? NaN, 9);
+      });
+      expect(h.gap).toBeLessThanOrEqual(1e-6);
+      const text = await run("optimize", "--solver", "auto", "--count", "1", ...store);
+      expect(text.stdout).toContain("Solver: highs");
+      expect((await run("optimize", "--solver", "cplex", ...store)).code).toBe(EXIT_USAGE);
+    });
+  });
+
   it("rejects bad options", async () => {
     await withStore(async (run, store) => {
       for (const args of [

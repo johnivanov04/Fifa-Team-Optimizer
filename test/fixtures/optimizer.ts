@@ -116,6 +116,8 @@ export interface BruteOptions {
   positionLocks?: { itemId: number; slotId: string }[];
   allowLoans?: boolean;
   scoreSource?: "baseline" | "rating";
+  ruleset?: typeof FC27_RULESET;
+  affiliations?: number[][];
 }
 
 export interface BruteResult {
@@ -152,8 +154,9 @@ export function bruteForce(
         reserves: [],
       };
       const chem = calculateChemistry(lineup, {
-        ruleset: FC27_RULESET,
+        ruleset: o.ruleset ?? FC27_RULESET,
         manager: o.manager ?? null,
+        affiliations: o.affiliations ?? [],
       }).total;
       if (chem < (o.minChemistry ?? 0)) return;
       const mean = sum / slots.length;
@@ -239,4 +242,16 @@ export function smallPool(seed: number): OptimizerCard[] {
       nation: pick([20, 21, 21, 22, 23]),
     }),
   );
+}
+
+/** Sequential diversity reference: each next set is the best one differing by ≥ k from all chosen. */
+export function diverseTop(sets: BruteResult["sets"], n: number, k: number): BruteResult["sets"] {
+  const out: BruteResult["sets"] = [];
+  for (const s of sets) {
+    const ids = s.ids.split(",");
+    if (out.every((o) => ids.filter((id) => !o.ids.split(",").includes(id)).length >= k))
+      out.push(s);
+    if (out.length >= n) break;
+  }
+  return out;
 }

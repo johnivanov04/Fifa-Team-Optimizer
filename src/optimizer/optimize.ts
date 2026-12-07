@@ -21,8 +21,10 @@ import {
   EPS,
   type CompiledProblem,
   type SearchSolution,
+  setChemistry,
 } from "./search.js";
 import { localSearch } from "./heuristic.js";
+import { solveWithHighs, type HighsInstance } from "./highs.js";
 import type {
   AlternativeComparison,
   OptimalityStatus,
@@ -32,6 +34,7 @@ import type {
   SearchStats,
   SlotResult,
   OptimizationResult,
+  SolverUsed,
 } from "./types.js";
 
 export const DEFAULT_CHEMISTRY_WEIGHT = 5;
@@ -153,6 +156,10 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
   if (w !== undefined && (!Number.isFinite(w) || w < 0))
     problems.push("Chemistry weight must be a non-negative number.");
   if (req.formations.length === 0) problems.push("No formation selected.");
+  const solverChoice = req.solver ?? "auto";
+  if (solverChoice === "highs" && req.highs === undefined) {
+    problems.push('Solver "highs" requested but the HiGHS runtime was not loaded.');
+  }
   for (const f of req.formations) {
     const fp = validateFormation(f);
     if (fp.length > 0) problems.push(`Formation ${f.id} is invalid: ${fp.join("; ")}.`);
@@ -218,6 +225,10 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
   if (problems.length > 0) {
     return {
       status: "invalid-request",
+      solver: null,
+      cancelled: false,
+      upperBound: null,
+      gap: null,
       lineups: [],
       searches: [],
       runtimeMs: Date.now() - started,
@@ -252,12 +263,16 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
     sol: SearchSolution;
     complete: boolean;
   }[] = [];
-  const totalBudget = req.limits?.timeMs ?? DEFAULT_TIME_MS;
+  // Keep a small reserve of the end-to-end budget for verification and explanations.
+  const requestedBudget = req.limits?.timeMs ?? DEFAULT_TIME_MS;
+  const totalBudget = requestedBudget - Math.min(150, requestedBudget * 0.05);
   const maxNodes = req.limits?.maxNodes ?? DEFAULT_MAX_NODES;
   const combos = req.formations.flatMap((formation) =>
     managers.map((manager) => ({ formation, manager })),
   );
   const indexOfItem = new Map(pool.map((c, i) => [c.itemId, i]));
+  /** Per search: the best lineup (or infeasibility) was proven. */
+  const firstProvenAll: boolean[] = [];
 
   combos.forEach(({ formation, manager }, comboIndex) => {
     const t0 = Date.now();
@@ -328,8 +343,13 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
     }
     if (reasons.length > 0) {
       problems.push(`${formation.id}: infeasible — ${reasons.join("; ")}.`);
+      firstProvenAll.push(true);
       searches.push(
         stat({
+          solver: "branch-and-bound",
+          buildMs: 0,
+          firstFeasibleMs: null,
+          fallbackReason: null,
           nodes: 0,
           termination: "precheck",
           status: "infeasible",
@@ -340,60 +360,174 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
       return;
     }
 
-    const forbidden: Set<number>[] = [];
-    let nodes = 0;
-    let complete = true;
-    let upper: number | null = null;
     const deadline = t0 + (totalBudget - (Date.now() - started)) / (combos.length - comboIndex);
-    let bestObjective: number | null = null;
-    // One pass for the k best distinct lineups when alternatives need only differ
-    // by one player; otherwise one exact search per alternative with diversity
-    // constraints against the earlier ones.
-    const rounds = minDiff === 1 ? 1 : count;
-    for (let k = 0; k < rounds; k++) {
-      const heuristicDeadline = Math.min(
-        deadline,
-        Date.now() + Math.max(50, (deadline - Date.now()) * 0.05),
-      );
-      const initial = localSearch(problem, {
-        wc,
-        minChemistry: minChem,
-        lockedCards,
-        positionLocks,
+    const common = { wc, minChemistry: minChem, lockedCards, positionLocks, minDifferent: minDiff };
+    const heuristicStart = (forbidden: Set<number>[]) =>
+      localSearch(problem, {
+        ...common,
         forbidden,
-        minDifferent: minDiff,
-        deadline: heuristicDeadline,
+        deadline: Math.min(deadline, Date.now() + Math.max(100, (deadline - Date.now()) * 0.1)),
       });
-      const out = branchAndBound(problem, {
-        initial,
-        keep: minDiff === 1 ? count : 1,
-        wc,
-        minChemistry: minChem,
-        lockedCards,
-        positionLocks,
-        forbidden,
-        minDifferent: minDiff,
-        deadline,
-        maxNodes: Math.max(0, maxNodes - nodes),
-        onProgress: (n, inc) =>
-          req.onProgress?.({
-            formationId: formation.id,
-            nodes: nodes + n,
-            elapsedMs: Date.now() - started,
-            incumbent: inc,
-          }),
-      });
-      nodes += out.nodes;
-      if (k === 0) upper = out.upperBound;
-      if (out.termination !== "completed") complete = false;
-      if (out.solutions.length === 0) break;
-      bestObjective ??= out.solutions[0]?.objective ?? null;
-      for (const sol of out.solutions) {
-        found.push({ formation, manager, problem, sol, complete: out.termination === "completed" });
-        forbidden.push(new Set(sol.assignment));
-      }
-      if (out.termination !== "completed") break;
+    interface Acc {
+      used: SolverUsed;
+      nodes: number;
+      complete: boolean;
+      upper: number | null;
+      bestObjective: number | null;
+      firstFeasibleMs: number | null;
+      buildMs: number;
+      cancelled: boolean;
+      firstProven: boolean;
+      failed: string | null;
     }
+    const fresh = (used: SolverUsed): Acc => ({
+      used,
+      nodes: 0,
+      complete: true,
+      upper: null,
+      bestObjective: null,
+      firstFeasibleMs: null,
+      buildMs: 0,
+      cancelled: false,
+      firstProven: false,
+      failed: null,
+    });
+    const verified = (sol: SearchSolution, forbidden: readonly Set<number>[]): boolean => {
+      const ids = new Set(sol.assignment);
+      if (ids.size !== problem.slots.length) return false;
+      if (new Set(sol.assignment.map((ci) => problem.cards[ci]?.assetId)).size !== ids.size)
+        return false;
+      if (sol.assignment.some((ci, si) => Number.isNaN(problem.score[ci]?.[si] ?? NaN)))
+        return false;
+      for (const [si, ci] of positionLocks) if (sol.assignment[si] !== ci) return false;
+      for (const ci of lockedCards) if (!ids.has(ci)) return false;
+      if (forbidden.some((f) => sol.assignment.filter((ci) => !f.has(ci)).length < minDiff))
+        return false;
+      return setChemistry(problem, sol.assignment).total >= minChem;
+    };
+
+    const runHighs = (highs: HighsInstance): { acc: Acc; entries: (typeof found)[number][] } => {
+      const acc = fresh("highs");
+      const forbidden: Set<number>[] = [];
+      const entries: (typeof found)[number][] = [];
+      for (let k = 0; k < count; k++) {
+        const initial = heuristicStart(forbidden);
+        if (k === 0 && initial) acc.firstFeasibleMs = Date.now() - t0;
+        const out = solveWithHighs(highs, problem, {
+          ...common,
+          forbidden,
+          deadline,
+          initial,
+          ...(req.signal ? { signal: req.signal } : {}),
+          ...(req.shouldStop ? { shouldStop: req.shouldStop } : {}),
+        });
+        acc.buildMs += out.buildMs;
+        acc.nodes += out.nodes;
+        if (out.termination === "solver-error") {
+          acc.failed = `HiGHS failed (${out.message ?? "unknown error"})`;
+          return { acc, entries };
+        }
+        if (k === 0) {
+          acc.upper = out.upperBound;
+          if (acc.firstFeasibleMs === null && out.firstFeasibleMs !== null) {
+            acc.firstFeasibleMs = Date.now() - t0 - out.solveMs + out.firstFeasibleMs;
+          }
+        }
+        if (out.termination === "cancelled") acc.cancelled = true;
+        if (out.infeasible) {
+          if (k === 0) acc.firstProven = true;
+          break;
+        }
+        const best = out.best;
+        const proven =
+          out.proven &&
+          best !== null &&
+          (out.upperBound === null || out.upperBound - best.objective <= 1e-6);
+        if (!proven) acc.complete = false;
+        if (k === 0) acc.firstProven = proven;
+        if (!best) break;
+        if (!verified(best, forbidden)) {
+          acc.failed = "a HiGHS solution failed independent verification";
+          return { acc, entries };
+        }
+        acc.bestObjective ??= best.objective;
+        entries.push({ formation, manager, problem, sol: best, complete: proven });
+        forbidden.push(new Set(best.assignment));
+        if (!proven) break;
+      }
+      return { acc, entries };
+    };
+
+    const runBranchAndBound = (): { acc: Acc; entries: (typeof found)[number][] } => {
+      const acc = fresh("branch-and-bound");
+      const forbidden: Set<number>[] = [];
+      const entries: (typeof found)[number][] = [];
+      // One pass for the k best distinct lineups when alternatives need only differ
+      // by one player; otherwise one exact search per alternative with diversity
+      // constraints against the earlier ones.
+      const rounds = minDiff === 1 ? 1 : count;
+      for (let k = 0; k < rounds; k++) {
+        const initial = heuristicStart(forbidden);
+        if (k === 0 && initial) acc.firstFeasibleMs = Date.now() - t0;
+        const out = branchAndBound(problem, {
+          ...common,
+          initial,
+          keep: minDiff === 1 ? count : 1,
+          forbidden,
+          deadline,
+          maxNodes: Math.max(0, maxNodes - acc.nodes),
+          ...(req.signal ? { signal: req.signal } : {}),
+          ...(req.shouldStop ? { shouldStop: req.shouldStop } : {}),
+          onProgress: (n, inc) =>
+            req.onProgress?.({
+              formationId: formation.id,
+              nodes: acc.nodes + n,
+              elapsedMs: Date.now() - started,
+              incumbent: inc,
+            }),
+        });
+        acc.nodes += out.nodes;
+        if (k === 0) {
+          acc.upper = out.upperBound;
+          if (acc.firstFeasibleMs === null && out.best) acc.firstFeasibleMs = Date.now() - t0;
+          acc.firstProven = out.termination === "completed";
+        }
+        if (out.termination === "cancelled") acc.cancelled = true;
+        if (out.termination !== "completed") acc.complete = false;
+        if (out.solutions.length === 0) break;
+        acc.bestObjective ??= out.solutions[0]?.objective ?? null;
+        for (const sol of out.solutions) {
+          entries.push({
+            formation,
+            manager,
+            problem,
+            sol,
+            complete: out.termination === "completed",
+          });
+          forbidden.push(new Set(sol.assignment));
+        }
+        if (out.termination !== "completed") break;
+      }
+      return { acc, entries };
+    };
+
+    // auto: HiGHS when loaded, except for the pure positional objective, where
+    // branch-and-bound proves optimality as fast or faster (Phase 5B benchmarks).
+    const pureQuality = wc === 0 && minChem === 0;
+    const wantHighs =
+      solverChoice === "highs" ||
+      (solverChoice === "auto" && req.highs !== undefined && !pureQuality);
+    let run = wantHighs && req.highs ? runHighs(req.highs) : runBranchAndBound();
+    let fallbackReason: string | null = null;
+    if (run.acc.failed !== null) {
+      fallbackReason = run.acc.failed;
+      warnings.push(`${formation.id}: ${fallbackReason}; used branch-and-bound instead.`);
+      run = runBranchAndBound();
+    }
+    found.push(...run.entries);
+    const { acc } = run;
+    const { bestObjective, complete, nodes } = acc;
+
     const status: OptimalityStatus =
       bestObjective === null
         ? complete
@@ -402,17 +536,29 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
         : complete
           ? "optimal"
           : "feasible";
-    if (bestObjective === null && complete)
+    if (bestObjective === null && complete) {
       problems.push(
         `${formation.id}: no lineup satisfies the constraints (minimum chemistry ${String(minChem)}).`,
       );
+    }
+    firstProvenAll.push(acc.firstProven);
     searches.push(
       stat({
+        solver: acc.used,
+        buildMs: acc.buildMs,
+        firstFeasibleMs: acc.firstFeasibleMs,
+        fallbackReason,
         nodes,
-        termination: complete ? "completed" : nodes >= maxNodes ? "node-limit" : "time-limit",
+        termination: acc.cancelled
+          ? "cancelled"
+          : complete
+            ? "completed"
+            : acc.used === "branch-and-bound" && nodes >= maxNodes
+              ? "node-limit"
+              : "time-limit",
         status,
         bestObjective,
-        upperBound: upper,
+        upperBound: acc.upper,
       }),
     );
   });
@@ -420,11 +566,14 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
   // --- merge, diversify, recalc ---------------------------------------------------
   const key = (f: (typeof found)[number]) =>
     f.sol.assignment.map((ci) => f.problem.cards[ci]?.itemId ?? 0).sort((a, b) => a - b);
-  const sorted = [...found].sort(
-    (a, b) =>
-      b.sol.objective - a.sol.objective ||
-      key(a).join(",").localeCompare(key(b).join(",")) ||
-      a.formation.id.localeCompare(b.formation.id),
+  // Objective first. Exact numerical ties (≤ EPS) keep solve order, which is
+  // deterministic and lists proven alternatives before any found at a limit;
+  // within one search that order already breaks ties by item IDs.
+  const order = new Map(found.map((f, i) => [f, i]));
+  const sorted = [...found].sort((a, b) =>
+    Math.abs(a.sol.objective - b.sol.objective) > EPS
+      ? b.sol.objective - a.sol.objective
+      : (order.get(a) ?? 0) - (order.get(b) ?? 0),
   );
   const accepted: typeof found = [];
   for (const f of sorted) {
@@ -441,8 +590,19 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
   const allComplete = searches.every(
     (s) => s.termination === "completed" || s.termination === "precheck",
   );
+  const everyFirstProven = firstProvenAll.every(Boolean);
   const lineups = accepted.map((f, i) =>
-    buildLineup(f, i + 1, accepted[0], req, wc, description, scoreFor, pool, allComplete),
+    buildLineup(
+      f,
+      i + 1,
+      accepted[0],
+      req,
+      wc,
+      description,
+      scoreFor,
+      pool,
+      f.complete && everyFirstProven,
+    ),
   );
   if (found.length < count && allComplete && found.length > 0) {
     warnings.push(
@@ -457,8 +617,24 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
       : allComplete
         ? "infeasible"
         : "no-solution-before-limit";
+  const solversUsed = new Set(
+    searches.filter((x) => x.termination !== "precheck").map((x) => x.solver),
+  );
+  const bounds = searches.filter((x) => x.termination !== "precheck").map((x) => x.upperBound);
+  const known = bounds.filter((b): b is number => b !== null);
+  const upperBound = known.length > 0 && known.length === bounds.length ? Math.max(...known) : null;
+  const bestObj = lineups[0]?.objective ?? null;
   return {
     status,
+    solver:
+      solversUsed.size === 0
+        ? null
+        : solversUsed.size === 1
+          ? ([...solversUsed][0] ?? null)
+          : "mixed",
+    cancelled: searches.some((x) => x.termination === "cancelled"),
+    upperBound,
+    gap: upperBound !== null && bestObj !== null ? Math.max(0, upperBound - bestObj) : null,
     lineups,
     searches,
     runtimeMs: Date.now() - started,

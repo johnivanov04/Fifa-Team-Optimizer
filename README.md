@@ -16,7 +16,7 @@ optimal lineups. See [PROJECT.md](PROJECT.md) for architecture, roadmap and deci
 - Heuristic positional scoring and ranking with explanations, coverage
   reporting and tactical profiles (Phase 4). The scores are **not** measured
   gameplay performance. See [docs/meta-scoring.md](docs/meta-scoring.md).
-- Exact lineup optimization (branch-and-bound) over the snapshot's cards,
+- Exact lineup optimization (HiGHS MIP with a branch-and-bound fallback) over the snapshot's cards,
   with chemistry, locks, loans, managers and explanations (Phase 5). See
   [docs/lineup-optimization.md](docs/lineup-optimization.md).
 - **Live synchronization with EA is not available.** Imports read export files

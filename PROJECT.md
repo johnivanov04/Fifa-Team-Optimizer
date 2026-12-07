@@ -15,17 +15,17 @@ screenshot recognition are not priorities.
 
 ## Roadmap
 
-| Phase | Scope                                   | Status                                                          |
-| ----- | --------------------------------------- | --------------------------------------------------------------- |
-| 0     | Project foundation and club data parser | Complete                                                        |
-| 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked                             |
-| 2     | Player metadata enrichment              | Engine complete; awaiting licensed data                         |
-| 3     | Chemistry calculation engine            | Complete; V1 validated in-game (3 configurations)               |
-| 4     | Meta and positional scoring engine      | Complete (heuristic; not outcome-validated)                     |
-| 5     | Lineup optimization algorithm           | Complete (exact B&B; proven on 91 cards, time-limited at scale) |
-| 6     | Frontend and user experience            |                                                                 |
-| 7     | Budget-based transfer recommendations   |                                                                 |
-| 8     | Testing, deployment and release         |                                                                 |
+| Phase | Scope                                   | Status                                                                            |
+| ----- | --------------------------------------- | --------------------------------------------------------------------------------- |
+| 0     | Project foundation and club data parser | Complete                                                                          |
+| 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked                                               |
+| 2     | Player metadata enrichment              | Engine complete; awaiting licensed data                                           |
+| 3     | Chemistry calculation engine            | Complete; V1 validated in-game (3 configurations)                                 |
+| 4     | Meta and positional scoring engine      | Complete (heuristic; not outcome-validated)                                       |
+| 5     | Lineup optimization algorithm           | Complete (B&B + HiGHS MIP; proven optimal on 554/1,000 synthetic clubs in ≤ 10 s) |
+| 6     | Frontend and user experience            |                                                                                   |
+| 7     | Budget-based transfer recommendations   |                                                                                   |
+| 8     | Testing, deployment and release         |                                                                                   |
 
 ## Constraints
 
@@ -39,7 +39,9 @@ screenshot recognition are not priorities.
 - No numeric-code mapping without recorded evidence. No assumed offsets.
 - Publicly reachable data (e.g. a shared FUT.GG club page) is not licensed
   data. It is never collected automatically.
-- Minimal dependencies. Runtime: `zod` only.
+- Minimal dependencies. Runtime: `zod` and `highs` (MIT, WebAssembly MIP
+  solver, exact pin 1.15.4; justification and checks in
+  `docs/lineup-optimization.md`).
 
 ## Architecture
 
@@ -80,6 +82,7 @@ src/
   optimizer/types.ts     OptimizeRequest / OptimizationResult / RecommendedLineup
   optimizer/search.ts    Exact branch-and-bound (bounds, symmetry, fast set chemistry)
   optimizer/heuristic.ts Local-search incumbent (never reported as optimal on its own)
+  optimizer/highs.ts     HiGHS MIP model (exact two-sided chemistry), solve, decode
   optimizer/optimize.ts  Validation, pre-checks, formations × managers, engine recheck, explanations
   optimizer/input.ts     OwnedPlayer + declared classifications -> OptimizerCard
   cli/run.ts             CLI logic with injected I/O (testable)
@@ -291,9 +294,19 @@ Unverified layouts need an explicit opt-in and carry their status.
 **Classifications.** Declared through a local JSON file. Undeclared cards are
 treated as standard with a provisional flag. Strict mode excludes them.
 
-**No new dependencies.** A MIP solver (HiGHS via WebAssembly) is the
-recommended upgrade for 500+ card clubs. Installing it was blocked by this
-environment's permission policy and needs the owner's approval.
+**Phase 5B: HiGHS MIP backend** (approved dependency `highs@1.15.4`).
+
+- **Exact model:** two-sided tier indicators and an exact min(3, ·) per
+  card, with ICON every-league links linearized. Identical positions are
+  grouped, so equivalent-slot permutations do not exist.
+- **Defaults:** `solver: "auto"` (HiGHS for chemistry objectives,
+  branch-and-bound for quality-only and as the fall-back on any HiGHS error
+  or verification failure) and a 10 s CLI budget.
+- **Claims:** optimality only with HiGHS status Optimal and a gap ≤ 1e-6
+  (`mip_rel_gap = 0`).
+- **Verification:** every solution is recomputed and checked independently.
+- **Cancellation:** `AbortSignal` and `shouldStop()`; the latter is for
+  worker threads.
 
 ### Phase 4 decisions
 
@@ -484,6 +497,7 @@ node dist/cli/main.js optimize --objective quality --profile counter
 node dist/cli/main.js optimize --lock-position ST=<itemId> --exclude <itemId> --loans active
 node dist/cli/main.js optimize --classifications data/validation/classifications.json --explain
 node dist/cli/main.js optimize --formation 4-4-2 --allow-unverified --time-limit 60
+node dist/cli/main.js optimize --solver branch-and-bound      # force the 5A solver (default: auto)
 ```
 
 Lineup file (all fields except `formation` and `starters` are optional):
@@ -561,7 +575,6 @@ in-game (see `docs/chemistry-rules.md`).
 11. **Scoring validity.** Do higher heuristic scores predict better in-game
     results? Nothing is measured yet, and the weights are subjective. Gaps
     of about 1 point are within weight uncertainty.
-12. **Solver scale.** The dependency-free B&B proves optimality on the
-    91-card sample but hits the time limit on 554/1000-card clubs when
-    chemistry matters (see the Phase 5 benchmarks). Adopting a MIP solver
-    (HiGHS/WASM) needs approval of the new dependency.
+12. **Solver scale (resolved in 5B).** HiGHS proves optimality on all
+    measured 554- and 1,000-card clubs within 10 s. Still open: real full-club
+    data (only 91 of 554 cards are available) and per-solve memory profiling.

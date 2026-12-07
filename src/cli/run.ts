@@ -43,6 +43,7 @@ import { FORMATIONS as ALL_FORMATIONS, getFormation } from "../chemistry/formati
 import type { ChemistryProfile, Formation, Manager } from "../chemistry/types.js";
 import { toOptimizerCards } from "../optimizer/input.js";
 import { optimizeLineups } from "../optimizer/optimize.js";
+import { loadHighs, type HighsInstance } from "../optimizer/highs.js";
 import type { ObjectiveMode } from "../optimizer/types.js";
 import { z } from "zod";
 import { DEFAULT_SNAPSHOT_DIR, SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
@@ -191,7 +192,10 @@ Optimize options:
   --classifications <file> JSON {"<itemId>": "standard"|"icon"|"hero"|"hall-of-fut"}.
   --strict-chemistry       Exclude cards without a declared classification.
   --score-source <s>       baseline | rating (default baseline).
-  --time-limit <seconds>   Total search time (default 30).
+  --time-limit <seconds>   Total time budget (default 10).
+  --solver <s>             auto | highs | branch-and-bound (default auto:
+                           HiGHS for chemistry objectives, branch-and-bound
+                           for quality-only or if HiGHS is unavailable).
   --explain                Explain every selection.
   --json                   Print machine-readable JSON.
   -h, --help               Show this help.
@@ -288,6 +292,7 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "score-source",
     "time-limit",
     "explain",
+    "solver",
   ],
 };
 
@@ -341,6 +346,7 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         "score-source": { type: "string" },
         "time-limit": { type: "string" },
         explain: { type: "boolean" },
+        solver: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -844,6 +850,7 @@ interface OptimizeValues {
   readonly "score-source"?: string | undefined;
   readonly "time-limit"?: string | undefined;
   readonly explain?: boolean | undefined;
+  readonly solver?: string | undefined;
 }
 
 function itemIdArg(text: string, flag: string): number {
@@ -852,6 +859,12 @@ function itemIdArg(text: string, flag: string): number {
     throw new UsageError(`${flag} expects an item ID, got "${text}".`);
   return n;
 }
+
+/** Default end-to-end optimization budget for the CLI, in seconds. */
+export const DEFAULT_TIME_LIMIT_S = 10;
+
+/** Default optimizer backend for the CLI (see docs/lineup-optimization.md, "Solver selection"). */
+export const DEFAULT_SOLVER = "auto";
 
 function selectFormations(v: OptimizeValues): Formation[] {
   const allowUnverified = v["allow-unverified"] === true;
@@ -908,7 +921,11 @@ async function runOptimize(
     if (objective !== "balanced")
       throw new UsageError("--chemistry-weight applies only to --objective balanced.");
   }
-  const timeLimit = optionalCount(v["time-limit"], "--time-limit") ?? 30;
+  const timeLimit = optionalCount(v["time-limit"], "--time-limit") ?? DEFAULT_TIME_LIMIT_S;
+  const solver = v.solver ?? DEFAULT_SOLVER;
+  if (solver !== "branch-and-bound" && solver !== "highs" && solver !== "auto") {
+    throw new UsageError('--solver must be "branch-and-bound", "highs" or "auto".');
+  }
   const positionLocks = (v["lock-position"] ?? []).map((a) => {
     const m = /^([A-Z]+)=(\d+)$/.exec(a);
     if (!m) throw new UsageError(`--lock-position expects <slotId>=<itemId>, got "${a}".`);
@@ -941,6 +958,18 @@ async function runOptimize(
 
   const snapshot = await store.resolve(v.snapshot ?? "latest");
   const cards = toOptimizerCards(snapshot.players, declared);
+  let highs: HighsInstance | undefined;
+  if (solver !== "branch-and-bound") {
+    try {
+      highs = await loadHighs();
+    } catch (err) {
+      if (solver === "highs") {
+        io.stderr(`Cannot load the HiGHS solver: ${errorMessage(err)}\n`);
+        return EXIT_USAGE;
+      }
+      io.stderr(`HiGHS unavailable (${errorMessage(err)}); using branch-and-bound.\n`);
+    }
+  }
   let lastProgress = Date.now();
   const result = optimizeLineups({
     cards,
@@ -963,6 +992,9 @@ async function runOptimize(
     nowEpochSeconds: Math.floor((io.now ?? (() => new Date()))().getTime() / 1000),
     ruleset: FC27_RULESET,
     limits: { timeMs: timeLimit * 1000 },
+    solver,
+    ...(highs ? { highs } : {}),
+    ...(io.signal ? { signal: io.signal } : {}),
     club: {
       observed: snapshot.completeness.observed,
       expectedTotal: snapshot.completeness.expectedTotal,
