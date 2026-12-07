@@ -40,3 +40,8 @@ export * from "./chemistry/formations.js";
 export * from "./chemistry/engine.js";
 export * from "./chemistry/validate.js";
 export * from "./chemistry/lineupFile.js";
+export * from "./scoring/types.js";
+export * from "./scoring/profiles.js";
+export * from "./scoring/engine.js";
+export * from "./scoring/input.js";
+export * from "./scoring/lineup.js";

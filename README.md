@@ -3,7 +3,7 @@
 Imports an EA FC 27 Ultimate Team club export and, in later phases, will recommend
 optimal lineups. See [PROJECT.md](PROJECT.md) for architecture, roadmap and decisions.
 
-## Current status: Phase 3 chemistry engine
+## Current status: Phase 4 positional scoring
 
 - A validated club-data parser and CLI report (Phase 0).
 - Provider-based imports with local, immutable club snapshots, comparisons and
@@ -13,6 +13,9 @@ optimal lineups. See [PROJECT.md](PROJECT.md) for architecture, roadmap and deci
 - A chemistry engine with formations, lineup validation and per-player
   explanations (Phase 3). **Not yet validated in-game.** See
   [docs/chemistry-rules.md](docs/chemistry-rules.md).
+- Heuristic positional scoring and ranking with explanations, coverage
+  reporting and tactical profiles (Phase 4). The scores are **not** measured
+  gameplay performance. See [docs/meta-scoring.md](docs/meta-scoring.md).
 - **Live synchronization with EA is not available.** Imports read export files
   you supply. See [docs/integration-research.md](docs/integration-research.md).
 - **No metadata source is bundled.** No licensed source is available yet, and
@@ -28,6 +31,7 @@ node dist/cli/main.js status
 node dist/cli/main.js coverage latest --metadata data/metadata/my-dataset.json
 node dist/cli/main.js formations
 node dist/cli/main.js chemistry data/lineups/my-xi.json
+node dist/cli/main.js rank-all --limit 5
 ```
 
 Club exports, metadata datasets and lineup files belong in `data/`, which is git-ignored. Never commit personal club data.

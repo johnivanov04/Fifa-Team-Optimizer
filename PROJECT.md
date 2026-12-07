@@ -21,7 +21,7 @@ screenshot recognition are not priorities.
 | 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked               |
 | 2     | Player metadata enrichment              | Engine complete; awaiting licensed data           |
 | 3     | Chemistry calculation engine            | Complete; V1 validated in-game (3 configurations) |
-| 4     | Meta and positional scoring engine      |                                                   |
+| 4     | Meta and positional scoring engine      | Complete (heuristic; not outcome-validated)       |
 | 5     | Lineup optimization algorithm           |                                                   |
 | 6     | Frontend and user experience            |                                                   |
 | 7     | Budget-based transfer recommendations   |                                                   |
@@ -72,14 +72,20 @@ src/
   chemistry/engine.ts    calculateChemistry: pure, deterministic scoring
   chemistry/validate.ts  Lineup validity (separate from scoring), loan policy
   chemistry/lineupFile.ts Lineup JSON schema; snapshot -> StartingLineup adapter
+  scoring/types.ts       ScoringProfile, PlayerScore, components, coverage, explanations
+  scoring/profiles.ts    Versioned weight profiles (balanced/counter/possession/defensive), validation
+  scoring/engine.ts      scorePlayer, rankPlayers, comparePlayers, rankingSensitivity (pure)
+  scoring/input.ts       OwnedPlayer (+ verified enrichment) -> ScoringCard
+  scoring/lineup.ts      Intrinsic scores beside chemistry for a lineup (never combined)
   cli/run.ts             CLI logic with injected I/O (testable)
   cli/report.ts          `report` rendering (pure)
   cli/syncReport.ts      `import`/`snapshots`/`compare`/`status` rendering (pure)
   cli/metadataReport.ts  `metadata`/`enrich`/`coverage`/`unresolved`/`conflicts` rendering
   cli/chemistryReport.ts `formations`/`chemistry` rendering
+  cli/scoringReport.ts   `profiles`/`score`/`rank`/`rank-all`/`compare-players`/`score-coverage`
   cli/main.ts            Process entry point (only file touching fs/stdout)
   index.ts               Public library API
-docs/                    Research notes (integration-, metadata-research.md, chemistry-rules.md)
+docs/                    Research notes (integration-, metadata-research.md, chemistry-rules.md, meta-scoring.md)
 test/                    Vitest suites + synthetic fixture builders
 data/                    Local, git-ignored club exports, snapshots, metadata datasets, lineups
 ```
@@ -252,6 +258,38 @@ never added or removed. Market prices and match statistics are excluded from
   enforces this.
 - Tests assert that `data/` is ignored and has no tracked files.
 
+### Phase 4 decisions
+
+**Scores are heuristics.** Weights are subjective starting hypotheses
+(`docs/meta-scoring.md`). They are not fitted to outcomes and are not a
+partner site's formula. Every score carries `kind: "heuristic"`.
+
+**Two scores per card.**
+
+- `baselineScore` uses face attributes only. It is comparable across all
+  cards and is the default ranking key.
+- `enrichedScore` uses detailed attributes (replacing the face score,
+  never added to it) plus bonuses from verified data. It is comparable only
+  between equal coverage signatures; ranking by it otherwise warns.
+
+**Missing is not bad.** Unavailable components add 0 and are listed with
+reasons. Unresolved PlayStyle and Role codes are never treated as absence;
+`potentialPoints` bounds their possible effect. Identical cards share a
+rank whatever their metadata.
+
+**Profiles are versioned and validated.** Weights are non-negative and sum
+to 1 per position. GK uses goalkeeper attributes only. Tactical profiles
+and `--adjust` multiply the weights and renormalize. Roles reweight within
+a position.
+
+**Chemistry stays separate.** `evaluateLineup` reports intrinsic scores and
+chemistry side by side. There is no chemistry-adjusted score, because
+chemistry-style boosts are unverified. Phase 5 must add chemistry exactly
+once.
+
+**Explanations reconcile exactly.** Terms sum to the scores, and pairwise
+drivers sum to the score difference. Tests enforce this.
+
 ### Phase 3 decisions
 
 **Rules are data, with evidence.** `ChemistryRuleset` is versioned
@@ -392,6 +430,15 @@ node dist/cli/main.js conflicts latest --metadata <file>
 node dist/cli/main.js formations
 node dist/cli/main.js chemistry data/lineups/my-xi.json [--snapshot latest] [--json]
 node dist/cli/main.js chemistry my-xi.json --manager-nation <id> --manager-league <id>
+
+# Phase 4: positional scoring (heuristic)
+node dist/cli/main.js profiles
+node dist/cli/main.js rank ST [--profile counter] [--role poacher] [--sensitivity]
+node dist/cli/main.js rank-all --limit 5
+node dist/cli/main.js score <itemId> [--position CM]
+node dist/cli/main.js compare-players CB <itemId> <itemId>
+node dist/cli/main.js score-coverage
+node dist/cli/main.js chemistry my-xi.json --score-profile balanced
 ```
 
 Lineup file (all fields except `formation` and `starters` are optional):
@@ -465,3 +512,7 @@ in-game (see `docs/chemistry-rules.md`).
     - 14 formation layouts.
 
     Lineups A–E remain available for further in-game checks.
+
+11. **Scoring validity.** Do higher heuristic scores predict better in-game
+    results? Nothing is measured yet, and the weights are subjective. Gaps
+    of about 1 point are within weight uncertainty.

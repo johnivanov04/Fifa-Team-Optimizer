@@ -16,6 +16,29 @@ import { parseClubSources, type ClubSource } from "../parser/parseClub.js";
 import { LocalFileProvider } from "../providers/localFile.js";
 import { compareSnapshots } from "../snapshots/diff.js";
 import { toSnapshotMeta } from "../snapshots/snapshot.js";
+import {
+  comparePlayers,
+  rankingSensitivity,
+  rankPlayers,
+  scorePlayer,
+  type RankBy,
+} from "../scoring/engine.js";
+import { toScoringCard } from "../scoring/input.js";
+import { evaluateLineup } from "../scoring/lineup.js";
+import {
+  adjustProfile,
+  getScoringProfile,
+  parseMultipliers,
+  SCORING_PROFILES,
+} from "../scoring/profiles.js";
+import {
+  SCORING_POSITIONS,
+  type ScoringCard,
+  type ScoringPosition,
+  type ScoringProfile,
+} from "../scoring/types.js";
+import type { ClubSnapshot } from "../snapshots/snapshot.js";
+import type { OwnedPlayer } from "../domain/player.js";
 import { DEFAULT_SNAPSHOT_DIR, SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
 import { computeSyncStatus, syncToStore } from "../sync/sync.js";
 import { CHEMISTRY_NOTE, formatChemistry, formatFormations } from "./chemistryReport.js";
@@ -28,6 +51,17 @@ import {
   METADATA_NOTE,
 } from "./metadataReport.js";
 import { buildJsonReport, formatTextReport } from "./report.js";
+import {
+  formatComparison,
+  formatLineupScores,
+  formatProfiles,
+  formatRankAll,
+  formatRanking,
+  formatScoreCoverage,
+  formatScores,
+  SCORING_NOTE,
+  type CoverageSummary,
+} from "./scoringReport.js";
 import {
   diffToJson,
   formatDiff,
@@ -67,6 +101,12 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club enrich|coverage|unresolved|conflicts <snapshot> [options]
        fc27-club formations [--json]
        fc27-club chemistry <lineup.json> [options]
+       fc27-club profiles [--json]
+       fc27-club score <itemId> [--position <pos>] [options]
+       fc27-club rank <position> [options]
+       fc27-club rank-all [options]
+       fc27-club compare-players <position> <itemId> <itemId> [more...] [options]
+       fc27-club score-coverage [options]
 
 Commands:
   report      Parse club export file(s) and print an import report. Saves nothing.
@@ -83,6 +123,12 @@ Commands:
               missing fields.
   formations  List supported formations, slot IDs and verification status.
   chemistry   Calculate chemistry for a lineup file against a snapshot.
+  profiles    List positional scoring profiles and their weights.
+  score       Score one owned card (all its eligible positions, or --position).
+  rank        Rank owned cards for a position.
+  rank-all    Top cards for every supported position.
+  compare-players  Compare owned cards for a position, with explanations.
+  score-coverage   Report which scoring components have data.
 
 Multiple files are merged and de-duplicated by item ID.
 
@@ -105,12 +151,24 @@ Options:
   --no-manager             (chemistry) Ignore any manager in the file.
   --loan-policy <p>        (chemistry) allow | disallow | allow-active
                            (default from file, else allow-active).
+  --score-profile <id>     (chemistry) Also show intrinsic positional scores.
+  --profile <id>           (scoring) balanced | counter | possession |
+                           defensive (default balanced).
+  --role <id>              (score, rank, compare-players) Tactical role.
+  --adjust <attr=x>        (scoring) Multiply a face-attribute weight; repeat.
+  --position <pos>         (score) Score only this position.
+  --rank-by <k>            (rank) baseline | enriched | rating (default baseline).
+  --include-ineligible     (rank) Also rank cards not eligible for the position.
+  --sensitivity            (rank) Show ranking sensitivity to weight changes.
+  --metadata <file>        Also for score, rank, rank-all, compare-players and
+                           score-coverage.
   --json                   Print machine-readable JSON.
   -h, --help               Show this help.
 
 ${LIVE_SYNC_NOTE}
 ${METADATA_NOTE}
 ${CHEMISTRY_NOTE}
+${SCORING_NOTE}
 `;
 
 type Command =
@@ -125,7 +183,13 @@ type Command =
   | "unresolved"
   | "conflicts"
   | "formations"
-  | "chemistry";
+  | "chemistry"
+  | "profiles"
+  | "score"
+  | "rank"
+  | "rank-all"
+  | "compare-players"
+  | "score-coverage";
 
 const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   report: ["expected-total", "diagnostics", "json"],
@@ -146,8 +210,27 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "manager-league",
     "no-manager",
     "loan-policy",
+    "score-profile",
     "json",
   ],
+  profiles: ["json"],
+  score: ["store", "snapshot", "metadata", "profile", "adjust", "json", "position", "role"],
+  rank: [
+    "store",
+    "snapshot",
+    "metadata",
+    "profile",
+    "adjust",
+    "json",
+    "role",
+    "limit",
+    "rank-by",
+    "include-ineligible",
+    "sensitivity",
+  ],
+  "rank-all": ["store", "snapshot", "metadata", "profile", "adjust", "json", "limit"],
+  "compare-players": ["store", "snapshot", "metadata", "profile", "adjust", "json", "role"],
+  "score-coverage": ["store", "snapshot", "metadata", "profile", "adjust", "json"],
 };
 
 function isCommand(value: string | undefined): value is Command {
@@ -174,6 +257,14 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         "manager-league": { type: "string" },
         "no-manager": { type: "boolean" },
         "loan-policy": { type: "string" },
+        "score-profile": { type: "string" },
+        profile: { type: "string" },
+        role: { type: "string" },
+        adjust: { type: "string", multiple: true },
+        position: { type: "string" },
+        "rank-by": { type: "string" },
+        "include-ineligible": { type: "boolean" },
+        sensitivity: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -265,10 +356,45 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
             managerLeague: optionalCount(values["manager-league"], "--manager-league"),
             noManager: values["no-manager"] === true,
             loanPolicy: loanPolicy as LoanPolicy | undefined,
+            scoreProfile:
+              values["score-profile"] === undefined
+                ? undefined
+                : resolveProfile(values["score-profile"], []),
           },
           io,
         );
       }
+      case "profiles":
+        requireArgs(args, 0, "profiles takes no arguments");
+        io.stdout(
+          json
+            ? JSON.stringify({ profiles: SCORING_PROFILES }, null, 2) + "\n"
+            : formatProfiles(SCORING_PROFILES),
+        );
+        return EXIT_OK;
+      case "score":
+      case "rank":
+      case "rank-all":
+      case "compare-players":
+      case "score-coverage":
+        return await runScoring(
+          command,
+          args,
+          {
+            store,
+            json,
+            snapshotRef: values.snapshot ?? "latest",
+            metadata: values.metadata ?? [],
+            profile: resolveProfile(values.profile ?? "balanced", values.adjust ?? []),
+            role: values.role,
+            position: values.position,
+            limit: countOrAll(values.limit ?? (command === "rank-all" ? "5" : "20"), "--limit"),
+            rankBy: parseRankBy(values["rank-by"]),
+            includeIneligible: values["include-ineligible"] === true,
+            sensitivity: values.sensitivity === true,
+          },
+          io,
+        );
       case "enrich":
       case "coverage":
       case "unresolved":
@@ -523,6 +649,7 @@ async function runChemistry(
     managerLeague: number | undefined;
     noManager: boolean;
     loanPolicy: LoanPolicy | undefined;
+    scoreProfile: ScoringProfile | undefined;
   },
   io: CliIO,
 ): Promise<number> {
@@ -566,6 +693,15 @@ async function runChemistry(
     affiliations: resolved.affiliations,
   });
 
+  const lineupScores = opts.scoreProfile
+    ? evaluateLineup(
+        resolved.lineup,
+        new Map(snapshot.players.map((p) => [p.itemId, toScoringCard(p)])),
+        result,
+        opts.scoreProfile,
+      )
+    : null;
+
   if (opts.json) {
     io.stdout(
       JSON.stringify(
@@ -576,6 +712,7 @@ async function runChemistry(
           validation,
           chemistry: result,
           observedRecords: resolved.observedRecords,
+          intrinsicScores: lineupScores,
           inGameParityVerified: false,
         },
         null,
@@ -593,10 +730,186 @@ async function runChemistry(
         owned,
         snapshot.id,
         resolved.observedRecords,
-      ),
+      ) + (lineupScores ? formatLineupScores(lineupScores) : ""),
     );
   }
   return validation.valid ? EXIT_OK : EXIT_IMPORT_ERRORS;
+}
+
+// --- scoring --------------------------------------------------------------------
+
+function resolveProfile(id: string, adjustments: readonly string[]): ScoringProfile {
+  const base = getScoringProfile(id);
+  if (!base) {
+    throw new UsageError(
+      `Unknown scoring profile "${id}" (${SCORING_PROFILES.map((p) => p.id).join(", ")}).`,
+    );
+  }
+  if (adjustments.length === 0) return base;
+  let multipliers;
+  try {
+    multipliers = parseMultipliers(adjustments);
+  } catch (err) {
+    throw new UsageError(errorMessage(err));
+  }
+  return adjustProfile(base, multipliers, {
+    id: `${base.id}+custom`,
+    name: `${base.name} (adjusted)`,
+    description: `${base.description} Adjusted: ${adjustments.join(", ")}.`,
+    version: `${base.version}+custom`,
+  });
+}
+
+function parseRankBy(value: string | undefined): RankBy {
+  if (value === undefined) return "baseline";
+  if (value === "baseline" || value === "enriched" || value === "rating") return value;
+  throw new UsageError('--rank-by must be "baseline", "enriched" or "rating".');
+}
+
+function parsePosition(value: string | undefined): ScoringPosition {
+  const pos = value?.toUpperCase();
+  if (pos !== undefined && (SCORING_POSITIONS as readonly string[]).includes(pos)) {
+    return pos as ScoringPosition;
+  }
+  throw new UsageError(`Position must be one of ${SCORING_POSITIONS.join(", ")}.`);
+}
+
+async function scoringCards(
+  snapshot: ClubSnapshot,
+  metadata: readonly string[],
+  io: CliIO,
+): Promise<{ cards: ScoringCard[] } | { exitCode: number }> {
+  const load = await loadCatalog(metadata, io);
+  if (!load.ok) return { exitCode: load.exitCode };
+  const enriched = metadata.length > 0 ? enrichPlayers(snapshot.players, load.catalog) : [];
+  return { cards: snapshot.players.map((p, i) => toScoringCard(p, enriched[i] ?? null)) };
+}
+
+function roleError<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof RangeError) throw new UsageError(err.message);
+    throw err;
+  }
+}
+
+async function runScoring(
+  command: "score" | "rank" | "rank-all" | "compare-players" | "score-coverage",
+  args: readonly string[],
+  opts: {
+    store: SnapshotStore;
+    json: boolean;
+    snapshotRef: string;
+    metadata: readonly string[];
+    profile: ScoringProfile;
+    role: string | undefined;
+    position: string | undefined;
+    limit: number;
+    rankBy: RankBy;
+    includeIneligible: boolean;
+    sensitivity: boolean;
+  },
+  io: CliIO,
+): Promise<number> {
+  const snapshot = await opts.store.resolve(opts.snapshotRef);
+  const loaded = await scoringCards(snapshot, opts.metadata, io);
+  if ("exitCode" in loaded) return loaded.exitCode;
+  const { cards } = loaded;
+  const owned = new Map<number, OwnedPlayer>(snapshot.players.map((p) => [p.itemId, p]));
+  const { profile } = opts;
+  const role = opts.role === undefined ? {} : { roleId: opts.role };
+  const out = (value: unknown, text: () => string): void => {
+    io.stdout(opts.json ? JSON.stringify(value, null, 2) + "\n" : text());
+  };
+  const findCard = (raw: string): ScoringCard => {
+    const id = parseNonNegativeInt(raw);
+    const card = id === undefined ? undefined : cards.find((c) => c.itemId === id);
+    if (!card) throw new UsageError(`Item ${raw} is not in snapshot ${snapshot.id}.`);
+    return card;
+  };
+
+  switch (command) {
+    case "score": {
+      requireArgs(args, 1, "score needs exactly one item ID");
+      const card = findCard(args[0] ?? "");
+      const positions =
+        opts.position === undefined
+          ? SCORING_POSITIONS.filter((p) => card.eligiblePositions.includes(p))
+          : [parsePosition(opts.position)];
+      const scores = roleError(() => positions.map((p) => scorePlayer(card, p, profile, role)));
+      out({ snapshotId: snapshot.id, scores }, () =>
+        formatScores(scores, card.itemId === null ? undefined : owned.get(card.itemId)),
+      );
+      return EXIT_OK;
+    }
+    case "rank": {
+      requireArgs(args, 1, "rank needs exactly one position");
+      const position = parsePosition(args[0]);
+      const ranking = roleError(() =>
+        rankPlayers(cards, position, profile, {
+          ...role,
+          rankBy: opts.rankBy,
+          includeIneligible: opts.includeIneligible,
+        }),
+      );
+      const sensitivity = opts.sensitivity
+        ? rankingSensitivity(cards, position, profile, {
+            topN: Math.min(5, ranking.entries.length),
+            alternatives: SCORING_PROFILES,
+          })
+        : null;
+      out({ snapshotId: snapshot.id, ranking, sensitivity }, () =>
+        formatRanking(ranking, owned, opts.limit, sensitivity),
+      );
+      return EXIT_OK;
+    }
+    case "rank-all": {
+      requireArgs(args, 0, "rank-all takes no arguments");
+      const rankings = SCORING_POSITIONS.map((p) => rankPlayers(cards, p, profile));
+      out(
+        {
+          snapshotId: snapshot.id,
+          rankings: rankings.map((r) => ({ ...r, entries: r.entries.slice(0, opts.limit) })),
+        },
+        () => formatRankAll(rankings, owned, opts.limit),
+      );
+      return EXIT_OK;
+    }
+    case "compare-players": {
+      if (args.length < 3)
+        throw new UsageError("compare-players needs a position and at least two item IDs.");
+      const position = parsePosition(args[0]);
+      const selected = args.slice(1).map(findCard);
+      const comparison = roleError(() => comparePlayers(selected, position, profile, role));
+      out({ snapshotId: snapshot.id, comparison }, () => formatComparison(comparison, owned));
+      return EXIT_OK;
+    }
+    case "score-coverage": {
+      requireArgs(args, 0, "score-coverage takes no arguments");
+      const components: Record<string, Record<string, number>> = {};
+      let ratio = 0;
+      for (const card of cards) {
+        const preferred = owned.get(card.itemId ?? -1)?.positions.preferred ?? "";
+        const pos = (SCORING_POSITIONS as readonly string[]).includes(preferred)
+          ? (preferred as ScoringPosition)
+          : (SCORING_POSITIONS.find((p) => card.eligiblePositions.includes(p)) ?? "CM");
+        const s = scorePlayer(card, pos, profile);
+        ratio += s.coverage.ratio;
+        for (const c of s.components) {
+          const entry = (components[c.id] ??= {});
+          entry[c.status] = (entry[c.status] ?? 0) + 1;
+        }
+      }
+      const summary: CoverageSummary = {
+        cards: cards.length,
+        components,
+        meanRatio: cards.length === 0 ? 0 : ratio / cards.length,
+      };
+      out({ snapshotId: snapshot.id, ...summary }, () => formatScoreCoverage(summary));
+      return EXIT_OK;
+    }
+  }
 }
 
 // --- argument helpers ----------------------------------------------------------
