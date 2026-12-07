@@ -39,9 +39,16 @@ import {
 } from "../scoring/types.js";
 import type { ClubSnapshot } from "../snapshots/snapshot.js";
 import type { OwnedPlayer } from "../domain/player.js";
+import { FORMATIONS as ALL_FORMATIONS, getFormation } from "../chemistry/formations.js";
+import type { ChemistryProfile, Formation, Manager } from "../chemistry/types.js";
+import { toOptimizerCards } from "../optimizer/input.js";
+import { optimizeLineups } from "../optimizer/optimize.js";
+import type { ObjectiveMode } from "../optimizer/types.js";
+import { z } from "zod";
 import { DEFAULT_SNAPSHOT_DIR, SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
 import { computeSyncStatus, syncToStore } from "../sync/sync.js";
 import { CHEMISTRY_NOTE, formatChemistry, formatFormations } from "./chemistryReport.js";
+import { formatOptimization, OPTIMIZE_NOTE } from "./optimizeReport.js";
 import {
   formatConflicts,
   formatCoverage,
@@ -107,6 +114,7 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club rank-all [options]
        fc27-club compare-players <position> <itemId> <itemId> [more...] [options]
        fc27-club score-coverage [options]
+       fc27-club optimize [options]
 
 Commands:
   report      Parse club export file(s) and print an import report. Saves nothing.
@@ -129,6 +137,7 @@ Commands:
   rank-all    Top cards for every supported position.
   compare-players  Compare owned cards for a position, with explanations.
   score-coverage   Report which scoring components have data.
+  optimize    Find the best starting XI(s) for the snapshot's cards.
 
 Multiple files are merged and de-duplicated by item ID.
 
@@ -162,6 +171,28 @@ Options:
   --sensitivity            (rank) Show ranking sensitivity to weight changes.
   --metadata <file>        Also for score, rank, rank-all, compare-players and
                            score-coverage.
+Optimize options:
+  --formation <id>         Formation to use; repeat for several. Default: the
+                           formations verified in-game (currently 4-3-3).
+  --all-formations         Every verified formation (with --allow-unverified:
+                           every registered formation).
+  --allow-unverified       Permit formations whose layout is not verified.
+  --objective <mode>       balanced | quality | chemistry-first (default balanced).
+  --chemistry-weight <w>   Weight w in mean + w × chemistry / 33 (default 5).
+  --min-chemistry <n>      Required squad chemistry, 0-33 (default 0).
+  --count <n>              Lineups to return (default 5).
+  --min-different <n>      Players each alternative must change (default 1).
+  --lock <itemId>          Require a card; repeat.
+  --lock-position <slot=itemId>  Require a card in a slot (e.g. ST=123); repeat.
+  --exclude <itemId>       Exclude a card; repeat.
+  --loans <policy>         exclude | active (default exclude).
+  --manager <nation:league>  Candidate manager by raw IDs; repeat. "none" = no
+                           manager (default when omitted).
+  --classifications <file> JSON {"<itemId>": "standard"|"icon"|"hero"|"hall-of-fut"}.
+  --strict-chemistry       Exclude cards without a declared classification.
+  --score-source <s>       baseline | rating (default baseline).
+  --time-limit <seconds>   Total search time (default 30).
+  --explain                Explain every selection.
   --json                   Print machine-readable JSON.
   -h, --help               Show this help.
 
@@ -169,6 +200,7 @@ ${LIVE_SYNC_NOTE}
 ${METADATA_NOTE}
 ${CHEMISTRY_NOTE}
 ${SCORING_NOTE}
+${OPTIMIZE_NOTE}
 `;
 
 type Command =
@@ -189,7 +221,8 @@ type Command =
   | "rank"
   | "rank-all"
   | "compare-players"
-  | "score-coverage";
+  | "score-coverage"
+  | "optimize";
 
 const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   report: ["expected-total", "diagnostics", "json"],
@@ -231,6 +264,31 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   "rank-all": ["store", "snapshot", "metadata", "profile", "adjust", "json", "limit"],
   "compare-players": ["store", "snapshot", "metadata", "profile", "adjust", "json", "role"],
   "score-coverage": ["store", "snapshot", "metadata", "profile", "adjust", "json"],
+  optimize: [
+    "store",
+    "snapshot",
+    "profile",
+    "adjust",
+    "json",
+    "formation",
+    "all-formations",
+    "allow-unverified",
+    "objective",
+    "chemistry-weight",
+    "min-chemistry",
+    "count",
+    "min-different",
+    "lock",
+    "lock-position",
+    "exclude",
+    "loans",
+    "manager",
+    "classifications",
+    "strict-chemistry",
+    "score-source",
+    "time-limit",
+    "explain",
+  ],
 };
 
 function isCommand(value: string | undefined): value is Command {
@@ -265,6 +323,24 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         "rank-by": { type: "string" },
         "include-ineligible": { type: "boolean" },
         sensitivity: { type: "boolean" },
+        formation: { type: "string", multiple: true },
+        "all-formations": { type: "boolean" },
+        "allow-unverified": { type: "boolean" },
+        objective: { type: "string" },
+        "chemistry-weight": { type: "string" },
+        "min-chemistry": { type: "string" },
+        count: { type: "string" },
+        "min-different": { type: "string" },
+        lock: { type: "string", multiple: true },
+        "lock-position": { type: "string", multiple: true },
+        exclude: { type: "string", multiple: true },
+        loans: { type: "string" },
+        manager: { type: "string", multiple: true },
+        classifications: { type: "string" },
+        "strict-chemistry": { type: "boolean" },
+        "score-source": { type: "string" },
+        "time-limit": { type: "string" },
+        explain: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -395,6 +471,9 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
           },
           io,
         );
+      case "optimize":
+        requireArgs(args, 0, "optimize takes options only");
+        return await runOptimize(values, store, json, io);
       case "enrich":
       case "coverage":
       case "unresolved":
@@ -734,6 +813,183 @@ async function runChemistry(
     );
   }
   return validation.valid ? EXIT_OK : EXIT_IMPORT_ERRORS;
+}
+
+// --- optimize -------------------------------------------------------------------
+
+const ClassificationsSchema = z.record(
+  z.string().regex(/^\d+$/),
+  z.enum(["standard", "icon", "hero", "hall-of-fut"]),
+);
+
+interface OptimizeValues {
+  readonly snapshot?: string | undefined;
+  readonly profile?: string | undefined;
+  readonly adjust?: string[] | undefined;
+  readonly formation?: string[] | undefined;
+  readonly "all-formations"?: boolean | undefined;
+  readonly "allow-unverified"?: boolean | undefined;
+  readonly objective?: string | undefined;
+  readonly "chemistry-weight"?: string | undefined;
+  readonly "min-chemistry"?: string | undefined;
+  readonly count?: string | undefined;
+  readonly "min-different"?: string | undefined;
+  readonly lock?: string[] | undefined;
+  readonly "lock-position"?: string[] | undefined;
+  readonly exclude?: string[] | undefined;
+  readonly loans?: string | undefined;
+  readonly manager?: string[] | undefined;
+  readonly classifications?: string | undefined;
+  readonly "strict-chemistry"?: boolean | undefined;
+  readonly "score-source"?: string | undefined;
+  readonly "time-limit"?: string | undefined;
+  readonly explain?: boolean | undefined;
+}
+
+function itemIdArg(text: string, flag: string): number {
+  const n = parseNonNegativeInt(text);
+  if (n === undefined || n === 0)
+    throw new UsageError(`${flag} expects an item ID, got "${text}".`);
+  return n;
+}
+
+function selectFormations(v: OptimizeValues): Formation[] {
+  const allowUnverified = v["allow-unverified"] === true;
+  if (v.formation && v.formation.length > 0) {
+    return v.formation.map((id) => {
+      const f = getFormation(id);
+      if (!f) throw new UsageError(`Unknown formation "${id}". Run "formations" to list them.`);
+      if (f.verification !== "verified" && !allowUnverified) {
+        throw new UsageError(
+          `Formation ${id} has an unverified (${f.verification}) slot layout; pass --allow-unverified to use it.`,
+        );
+      }
+      return f;
+    });
+  }
+  const pool = ALL_FORMATIONS.filter((f) => allowUnverified || f.verification === "verified");
+  if (v["all-formations"] === true) return pool;
+  return ALL_FORMATIONS.filter((f) => f.verification === "verified");
+}
+
+function parseManagers(args: readonly string[] | undefined): (Manager | null)[] {
+  if (!args || args.length === 0) return [null];
+  return args.map((a) => {
+    if (a === "none") return null;
+    const m = /^(\d+):(\d+)$/.exec(a);
+    if (!m) throw new UsageError(`--manager expects <nationId>:<leagueId> or "none", got "${a}".`);
+    return { nationId: Number(m[1]), leagueId: Number(m[2]) };
+  });
+}
+
+async function runOptimize(
+  v: OptimizeValues,
+  store: SnapshotStore,
+  json: boolean,
+  io: CliIO,
+): Promise<number> {
+  const objective = v.objective ?? "balanced";
+  if (!["balanced", "quality", "chemistry-first"].includes(objective)) {
+    throw new UsageError('--objective must be "balanced", "quality" or "chemistry-first".');
+  }
+  const loans = v.loans ?? "exclude";
+  if (loans !== "exclude" && loans !== "active")
+    throw new UsageError('--loans must be "exclude" or "active".');
+  const scoreSource = v["score-source"] ?? "baseline";
+  if (scoreSource !== "baseline" && scoreSource !== "rating") {
+    throw new UsageError('--score-source must be "baseline" or "rating".');
+  }
+  const weightText = v["chemistry-weight"];
+  let chemistryWeight: number | undefined;
+  if (weightText !== undefined) {
+    chemistryWeight = Number(weightText);
+    if (!/^\d+(\.\d+)?$/.test(weightText))
+      throw new UsageError("--chemistry-weight must be a non-negative number.");
+    if (objective !== "balanced")
+      throw new UsageError("--chemistry-weight applies only to --objective balanced.");
+  }
+  const timeLimit = optionalCount(v["time-limit"], "--time-limit") ?? 30;
+  const positionLocks = (v["lock-position"] ?? []).map((a) => {
+    const m = /^([A-Z]+)=(\d+)$/.exec(a);
+    if (!m) throw new UsageError(`--lock-position expects <slotId>=<itemId>, got "${a}".`);
+    return { slotId: m[1] ?? "", itemId: Number(m[2]) };
+  });
+  const formations = selectFormations(v);
+  const managers = parseManagers(v.manager);
+  const profile = resolveProfile(v.profile ?? "balanced", v.adjust ?? []);
+
+  const declared = new Map<number, ChemistryProfile>();
+  if (v.classifications !== undefined) {
+    let data: unknown;
+    try {
+      data = JSON.parse(await io.readFile(v.classifications)) as unknown;
+    } catch (err) {
+      io.stderr(`Cannot read classifications file: ${errorMessage(err)}\n`);
+      return EXIT_USAGE;
+    }
+    const parsed = ClassificationsSchema.safeParse(data);
+    if (!parsed.success) {
+      io.stderr(
+        'Classifications file must map item IDs to "standard", "icon", "hero" or "hall-of-fut".\n',
+      );
+      return EXIT_USAGE;
+    }
+    for (const [id, classification] of Object.entries(parsed.data)) {
+      declared.set(Number(id), { classification, basis: "declared" });
+    }
+  }
+
+  const snapshot = await store.resolve(v.snapshot ?? "latest");
+  const cards = toOptimizerCards(snapshot.players, declared);
+  let lastProgress = Date.now();
+  const result = optimizeLineups({
+    cards,
+    formations,
+    scoringProfile: profile,
+    scoreSource: scoreSource,
+    objective: {
+      mode: objective as ObjectiveMode,
+      ...(chemistryWeight === undefined ? {} : { chemistryWeight }),
+    },
+    minChemistry: optionalCount(v["min-chemistry"], "--min-chemistry") ?? 0,
+    count: optionalCount(v.count, "--count") ?? 5,
+    minDifferentPlayers: optionalCount(v["min-different"], "--min-different") ?? 1,
+    lockedItems: (v.lock ?? []).map((x) => itemIdArg(x, "--lock")),
+    excludedItems: (v.exclude ?? []).map((x) => itemIdArg(x, "--exclude")),
+    positionLocks,
+    loanPolicy: loans,
+    managers,
+    strictChemistry: v["strict-chemistry"] === true,
+    nowEpochSeconds: Math.floor((io.now ?? (() => new Date()))().getTime() / 1000),
+    ruleset: FC27_RULESET,
+    limits: { timeMs: timeLimit * 1000 },
+    club: {
+      observed: snapshot.completeness.observed,
+      expectedTotal: snapshot.completeness.expectedTotal,
+    },
+    onProgress: (p) => {
+      if (json || Date.now() - lastProgress < 2000) return;
+      lastProgress = Date.now();
+      io.stderr(
+        `  … ${p.formationId}: ${String(p.nodes)} nodes, ${(p.elapsedMs / 1000).toFixed(1)} s, best ${p.incumbent === null ? "none" : p.incumbent.toFixed(3)}\n`,
+      );
+    },
+  });
+  if (json) {
+    io.stdout(JSON.stringify({ snapshotId: snapshot.id, ...result }, null, 2) + "\n");
+  } else {
+    const owned = new Map<number, OwnedPlayer>(snapshot.players.map((p) => [p.itemId, p]));
+    io.stdout(formatOptimization(result, owned, v.explain === true));
+  }
+  switch (result.status) {
+    case "optimal":
+    case "feasible":
+      return EXIT_OK;
+    case "invalid-request":
+      return EXIT_USAGE;
+    default:
+      return EXIT_IMPORT_ERRORS;
+  }
 }
 
 // --- scoring --------------------------------------------------------------------

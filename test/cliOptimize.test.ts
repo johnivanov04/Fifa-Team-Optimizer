@@ -1,0 +1,183 @@
+import { describe, expect, it } from "vitest";
+import { EXIT_IMPORT_ERRORS, EXIT_OK, EXIT_USAGE, runCli, type CliIO } from "../src/cli/run.js";
+import { clubDoc, rawGoalkeeper } from "./fixtures/builders.js";
+import { card, nextTime, withTempDir } from "./fixtures/sync.js";
+
+function harness(files: Record<string, unknown>) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const io: CliIO = {
+    readFile: (path) => {
+      const v = files[path];
+      return v === undefined
+        ? Promise.reject(new Error("ENOENT: no such file"))
+        : Promise.resolve(typeof v === "string" ? v : JSON.stringify(v));
+    },
+    stdout: (t) => out.push(t),
+    stderr: (t) => err.push(t),
+    now: nextTime,
+  };
+  return async (...argv: string[]) => {
+    out.length = 0;
+    err.length = 0;
+    const code = await runCli(argv, io);
+    return { code, stdout: out.join(""), stderr: err.join("") };
+  };
+}
+
+// A synthetic 4-3-3 squad plus two extra strikers; all share league 6001 (fixture default).
+const OUTFIELD: [number, string][] = [
+  [2, "LB"],
+  [3, "CB"],
+  [4, "CB"],
+  [5, "RB"],
+  [6, "CM"],
+  [7, "CM"],
+  [8, "CM"],
+  [9, "LW"],
+  [10, "ST"],
+  [11, "RW"],
+  [12, "ST"],
+];
+const CLUB = clubDoc(
+  rawGoalkeeper({ id: 1, assetId: 800_001, resourceId: 800_001 }),
+  ...OUTFIELD.map(([n, pos]) => card(n, { preferredPosition: pos, possiblePositions: [pos] })),
+  card(13, {
+    preferredPosition: "ST",
+    possiblePositions: ["ST"],
+    attributeArray: [95, 95, 80, 90, 40, 85],
+    loans: 3,
+    loansInfo: { loanType: "MATCH_LOAN", loanValue: 3 },
+  }),
+);
+
+async function withStore(fn: (run: ReturnType<typeof harness>, store: string[]) => Promise<void>) {
+  await withTempDir(async (dir) => {
+    const run = harness({
+      "club.json": CLUB,
+      "classes.json": { "1": "standard", "10": "hall-of-fut" },
+      "bad-classes.json": { "1": "legend" },
+    });
+    const store = ["--store", dir];
+    expect((await run("import", "club.json", ...store)).code).toBe(EXIT_OK);
+    await fn(run, store);
+  });
+}
+
+describe("CLI optimize", () => {
+  it("optimizes the verified 4-3-3 by default and reports status, chemistry and searches", async () => {
+    await withStore(async (run, store) => {
+      const r = await run("optimize", "--count", "2", ...store);
+      expect(r.code).toBe(EXIT_OK);
+      expect(r.stdout).toContain("PROVEN OPTIMAL");
+      expect(r.stdout).toContain("4-3-3 (layout verified)");
+      expect(r.stdout).toMatch(/chemistry \d+\/33 \(provisional\)/);
+      expect(r.stdout).toContain("INCOMPLETE: best among these cards only");
+      expect(r.stdout).toContain("excluded: 1 loans");
+      expect(r.stdout).toContain("not proven best in-game");
+      expect(r.stdout).toMatch(/#2 {2}4-3-3/);
+    });
+  });
+
+  it("emits JSON with separate positional scores, chemistry and objective", async () => {
+    await withStore(async (run, store) => {
+      const json = JSON.parse(
+        (await run("optimize", "--json", "--count", "1", ...store)).stdout,
+      ) as {
+        status: string;
+        lineups: {
+          meanPositionalScore: number;
+          chemistry: number;
+          objective: number;
+          slots: { positionalScore: number }[];
+        }[];
+        searches: { status: string; runtimeMs: number }[];
+      };
+      expect(json.status).toBe("optimal");
+      const l = json.lineups[0];
+      expect(l?.slots).toHaveLength(11);
+      expect(l?.objective).toBeCloseTo(
+        (l?.meanPositionalScore ?? 0) + (5 * (l?.chemistry ?? 0)) / 33,
+        9,
+      );
+      expect(json.searches[0]?.status).toBe("optimal");
+    });
+  });
+
+  it("supports loans, locks, exclusions, managers, classifications and explanations", async () => {
+    await withStore(async (run, store) => {
+      const loans = await run("optimize", "--loans", "active", "--count", "1", "--json", ...store);
+      const loanSt = (
+        JSON.parse(loans.stdout) as { lineups: { slots: { itemId: number; loan: boolean }[] }[] }
+      ).lineups[0]?.slots.find((s) => s.itemId === 13);
+      expect(loanSt?.loan).toBe(true);
+      const excl = await run("optimize", "--exclude", "10", "--count", "1", "--json", ...store);
+      expect(excl.stdout).not.toMatch(/"itemId": 10,/);
+      const locked = await run(
+        "optimize",
+        "--lock-position",
+        "ST=12",
+        "--count",
+        "1",
+        "--json",
+        ...store,
+      );
+      expect(locked.stdout).toMatch(/"slotId": "ST",\s+"position": "ST",\s+"itemId": 12/);
+      const mgr = await run(
+        "optimize",
+        "--manager",
+        "7001:6001",
+        "--manager",
+        "none",
+        "--count",
+        "1",
+        ...store,
+      );
+      expect(mgr.stdout).toMatch(/manager: (nation 7001, league 6001|none)/);
+      const cls = await run(
+        "optimize",
+        "--classifications",
+        "classes.json",
+        "--count",
+        "1",
+        "--explain",
+        ...store,
+      );
+      expect(cls.stdout).toContain("hall-of-fut");
+      expect(cls.stdout).toContain("Why:");
+      expect(cls.stdout).toMatch(/Positional score \d+\.\d \(#\d+ of \d+ eligible for GK\)/);
+    });
+  });
+
+  it("requires opt-in for unverified formations and reports infeasibility", async () => {
+    await withStore(async (run, store) => {
+      const blocked = await run("optimize", "--formation", "4-4-2", ...store);
+      expect(blocked.code).toBe(EXIT_USAGE);
+      expect(blocked.stderr).toContain("--allow-unverified");
+      const allowed = await run("optimize", "--formation", "4-4-2", "--allow-unverified", ...store);
+      expect(allowed.code).toBe(EXIT_IMPORT_ERRORS); // no LM/RM in this club
+      expect(allowed.stdout).toContain("INFEASIBLE");
+      expect(allowed.stdout).toMatch(/no eligible card for LM \(LM\)/);
+      const strict = await run("optimize", "--strict-chemistry", ...store);
+      expect(strict.code).toBe(EXIT_IMPORT_ERRORS);
+    });
+  });
+
+  it("rejects bad options", async () => {
+    await withStore(async (run, store) => {
+      for (const args of [
+        ["--objective", "vibes"],
+        ["--loans", "all"],
+        ["--min-chemistry", "40"],
+        ["--manager", "x"],
+        ["--lock-position", "ST:12"],
+        ["--lock", "abc"],
+        ["--chemistry-weight", "3", "--objective", "quality"],
+        ["--classifications", "bad-classes.json"],
+        ["--formation", "9-9-9"],
+      ]) {
+        expect((await run("optimize", ...args, ...store)).code, args.join(" ")).toBe(EXIT_USAGE);
+      }
+    });
+  });
+});

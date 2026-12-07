@@ -45,3 +45,6 @@ export * from "./scoring/profiles.js";
 export * from "./scoring/engine.js";
 export * from "./scoring/input.js";
 export * from "./scoring/lineup.js";
+export * from "./optimizer/types.js";
+export { optimizeLineups, DEFAULT_CHEMISTRY_WEIGHT } from "./optimizer/optimize.js";
+export { toOptimizerCards } from "./optimizer/input.js";

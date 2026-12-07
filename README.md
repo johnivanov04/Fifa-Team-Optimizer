@@ -3,7 +3,7 @@
 Imports an EA FC 27 Ultimate Team club export and, in later phases, will recommend
 optimal lineups. See [PROJECT.md](PROJECT.md) for architecture, roadmap and decisions.
 
-## Current status: Phase 4 positional scoring
+## Current status: Phase 5 lineup optimization
 
 - A validated club-data parser and CLI report (Phase 0).
 - Provider-based imports with local, immutable club snapshots, comparisons and
@@ -16,6 +16,9 @@ optimal lineups. See [PROJECT.md](PROJECT.md) for architecture, roadmap and deci
 - Heuristic positional scoring and ranking with explanations, coverage
   reporting and tactical profiles (Phase 4). The scores are **not** measured
   gameplay performance. See [docs/meta-scoring.md](docs/meta-scoring.md).
+- Exact lineup optimization (branch-and-bound) over the snapshot's cards,
+  with chemistry, locks, loans, managers and explanations (Phase 5). See
+  [docs/lineup-optimization.md](docs/lineup-optimization.md).
 - **Live synchronization with EA is not available.** Imports read export files
   you supply. See [docs/integration-research.md](docs/integration-research.md).
 - **No metadata source is bundled.** No licensed source is available yet, and
@@ -32,6 +35,7 @@ node dist/cli/main.js coverage latest --metadata data/metadata/my-dataset.json
 node dist/cli/main.js formations
 node dist/cli/main.js chemistry data/lineups/my-xi.json
 node dist/cli/main.js rank-all --limit 5
+node dist/cli/main.js optimize --explain
 ```
 
 Club exports, metadata datasets and lineup files belong in `data/`, which is git-ignored. Never commit personal club data.

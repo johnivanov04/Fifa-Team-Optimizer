@@ -15,17 +15,17 @@ screenshot recognition are not priorities.
 
 ## Roadmap
 
-| Phase | Scope                                   | Status                                            |
-| ----- | --------------------------------------- | ------------------------------------------------- |
-| 0     | Project foundation and club data parser | Complete                                          |
-| 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked               |
-| 2     | Player metadata enrichment              | Engine complete; awaiting licensed data           |
-| 3     | Chemistry calculation engine            | Complete; V1 validated in-game (3 configurations) |
-| 4     | Meta and positional scoring engine      | Complete (heuristic; not outcome-validated)       |
-| 5     | Lineup optimization algorithm           |                                                   |
-| 6     | Frontend and user experience            |                                                   |
-| 7     | Budget-based transfer recommendations   |                                                   |
-| 8     | Testing, deployment and release         |                                                   |
+| Phase | Scope                                   | Status                                                          |
+| ----- | --------------------------------------- | --------------------------------------------------------------- |
+| 0     | Project foundation and club data parser | Complete                                                        |
+| 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked                             |
+| 2     | Player metadata enrichment              | Engine complete; awaiting licensed data                         |
+| 3     | Chemistry calculation engine            | Complete; V1 validated in-game (3 configurations)               |
+| 4     | Meta and positional scoring engine      | Complete (heuristic; not outcome-validated)                     |
+| 5     | Lineup optimization algorithm           | Complete (exact B&B; proven on 91 cards, time-limited at scale) |
+| 6     | Frontend and user experience            |                                                                 |
+| 7     | Budget-based transfer recommendations   |                                                                 |
+| 8     | Testing, deployment and release         |                                                                 |
 
 ## Constraints
 
@@ -77,17 +77,25 @@ src/
   scoring/engine.ts      scorePlayer, rankPlayers, comparePlayers, rankingSensitivity (pure)
   scoring/input.ts       OwnedPlayer (+ verified enrichment) -> ScoringCard
   scoring/lineup.ts      Intrinsic scores beside chemistry for a lineup (never combined)
+  optimizer/types.ts     OptimizeRequest / OptimizationResult / RecommendedLineup
+  optimizer/search.ts    Exact branch-and-bound (bounds, symmetry, fast set chemistry)
+  optimizer/heuristic.ts Local-search incumbent (never reported as optimal on its own)
+  optimizer/optimize.ts  Validation, pre-checks, formations × managers, engine recheck, explanations
+  optimizer/input.ts     OwnedPlayer + declared classifications -> OptimizerCard
   cli/run.ts             CLI logic with injected I/O (testable)
   cli/report.ts          `report` rendering (pure)
   cli/syncReport.ts      `import`/`snapshots`/`compare`/`status` rendering (pure)
   cli/metadataReport.ts  `metadata`/`enrich`/`coverage`/`unresolved`/`conflicts` rendering
   cli/chemistryReport.ts `formations`/`chemistry` rendering
   cli/scoringReport.ts   `profiles`/`score`/`rank`/`rank-all`/`compare-players`/`score-coverage`
+  cli/optimizeReport.ts  `optimize` rendering
   cli/main.ts            Process entry point (only file touching fs/stdout)
   index.ts               Public library API
-docs/                    Research notes (integration-, metadata-research.md, chemistry-rules.md, meta-scoring.md)
+docs/                    Research notes and specs (integration-, metadata-research, chemistry-rules,
+                         meta-scoring, lineup-optimization)
 test/                    Vitest suites + synthetic fixture builders
-data/                    Local, git-ignored club exports, snapshots, metadata datasets, lineups
+data/                    Local, git-ignored club exports, snapshots, metadata datasets, lineups,
+                         validation evidence, optimizer results
 ```
 
 Data flow:
@@ -257,6 +265,35 @@ never added or removed. Market prices and match statistics are excluded from
 - `src/` must not use network APIs, child processes or cookies. A test
   enforces this.
 - Tests assert that `data/` is ignored and has no tracked files.
+
+### Phase 5 decisions
+
+**Objective.** `mean positional score + w × chemistry / 33`, with w = 5 by
+default. The weight is an engineering assumption. Other modes: `quality`
+(w = 0) and `chemistry-first` (lexicographic). Minimum chemistry is a hard
+constraint. Chemistry is a function of the selected set, never a per-player
+score. Scores are the Phase 4 baselines (comparable across metadata
+coverage); there is an optional rating-only mode for comparison.
+
+**Exact branch-and-bound in TypeScript**, seeded by local search.
+`docs/lineup-optimization.md` covers the bounds, symmetry handling, swap
+dominance and statuses. Results are `optimal` only when every search
+completed. Limits give `feasible`, with a valid upper bound and gap. Low-
+scoring candidates are never pruned in advance.
+
+**Engine is the reference.** Every returned lineup is recalculated with the
+Phase 3 chemistry engine and validator. A disagreement with the solver's fast
+chemistry is a hard error.
+
+**Formations.** Only verified layouts are used by default (4-3-3).
+Unverified layouts need an explicit opt-in and carry their status.
+
+**Classifications.** Declared through a local JSON file. Undeclared cards are
+treated as standard with a provisional flag. Strict mode excludes them.
+
+**No new dependencies.** A MIP solver (HiGHS via WebAssembly) is the
+recommended upgrade for 500+ card clubs. Installing it was blocked by this
+environment's permission policy and needs the owner's approval.
 
 ### Phase 4 decisions
 
@@ -439,6 +476,14 @@ node dist/cli/main.js score <itemId> [--position CM]
 node dist/cli/main.js compare-players CB <itemId> <itemId>
 node dist/cli/main.js score-coverage
 node dist/cli/main.js chemistry my-xi.json --score-profile balanced
+
+# Phase 5: lineup optimization
+node dist/cli/main.js optimize                                  # best 5 balanced 4-3-3 XIs
+node dist/cli/main.js optimize --min-chemistry 33 --count 1
+node dist/cli/main.js optimize --objective quality --profile counter
+node dist/cli/main.js optimize --lock-position ST=<itemId> --exclude <itemId> --loans active
+node dist/cli/main.js optimize --classifications data/validation/classifications.json --explain
+node dist/cli/main.js optimize --formation 4-4-2 --allow-unverified --time-limit 60
 ```
 
 Lineup file (all fields except `formation` and `starters` are optional):
@@ -516,3 +561,7 @@ in-game (see `docs/chemistry-rules.md`).
 11. **Scoring validity.** Do higher heuristic scores predict better in-game
     results? Nothing is measured yet, and the weights are subjective. Gaps
     of about 1 point are within weight uncertainty.
+12. **Solver scale.** The dependency-free B&B proves optimality on the
+    91-card sample but hits the time limit on 554/1000-card clubs when
+    chemistry matters (see the Phase 5 benchmarks). Adopting a MIP solver
+    (HiGHS/WASM) needs approval of the new dependency.
