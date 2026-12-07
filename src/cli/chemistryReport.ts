@@ -9,6 +9,7 @@ import type {
   LinkDetail,
   SquadChemistryResult,
 } from "../chemistry/types.js";
+import type { ObservedRecord } from "../chemistry/lineupFile.js";
 import type { OwnedPlayer } from "../domain/player.js";
 
 export const CHEMISTRY_NOTE =
@@ -61,7 +62,9 @@ export function formatChemistry(
   ruleset: ChemistryRuleset,
   owned: ReadonlyMap<number, OwnedPlayer>,
   snapshotId: string,
+  observed: readonly ObservedRecord[] = [],
 ): string {
+  const observedBySlot = new Map(observed.map((o) => [o.slotId, o]));
   const m = result.manager;
   const lines = [
     `Chemistry: ${formation.id} (layout ${formation.verification})   Ruleset ${ruleset.id} v${ruleset.version}`,
@@ -75,13 +78,14 @@ export function formatChemistry(
   ];
   for (const p of result.players) {
     const card = p.itemId === null ? undefined : owned.get(p.itemId);
+    const rating = card?.rating ?? observedBySlot.get(p.slotId)?.rating ?? "";
     const mgr = p.managerPoints > 0 ? "+1" : p.managerCounted ? "cnt" : "";
     lines.push(
       [
         p.slotId.padEnd(6),
         p.position.padEnd(4),
-        String(p.itemId ?? "(empty)").padEnd(16),
-        String(card?.rating ?? "").padStart(3),
+        (p.origin === "observed" ? "(observed)" : String(p.itemId ?? "(empty)")).padEnd(16),
+        String(rating).padStart(3),
         (p.inPosition ? p.classification : "OUT OF POS").padEnd(12),
         link(p.club),
         link(p.league),
@@ -100,6 +104,19 @@ export function formatChemistry(
     "",
   );
 
+  if (observed.length > 0) {
+    lines.push("Manually observed records (not from the snapshot)");
+    for (const o of observed) {
+      const src = (v: number | null) =>
+        v === null ? "unknown (not counted)" : `same as item ${String(v)}`;
+      lines.push(
+        `  ${o.slotId}: ${o.label}${o.rating === null ? "" : ` ${String(o.rating)}`} ${o.positions.join("/")}; ` +
+          `club ${src(o.sources.club)}, league ${src(o.sources.league)}, nation ${src(o.sources.nation)}`,
+        `    evidence: ${o.evidence}`,
+      );
+    }
+    lines.push("");
+  }
   const issues = validation.issues;
   if (issues.length > 0) {
     lines.push("Lineup issues");

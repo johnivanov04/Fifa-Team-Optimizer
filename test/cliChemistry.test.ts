@@ -79,7 +79,7 @@ describe("CLI formations", () => {
     expect(r.code).toBe(EXIT_OK);
     expect(r.stdout).toContain("4-2-2-2");
     expect(r.stdout).toContain("LCDM=CDM");
-    expect(r.stdout).toMatch(/Unverified slot layouts \(15 of 15\)/);
+    expect(r.stdout).toMatch(/Unverified slot layouts \(14 of 15\)/);
     const json = JSON.parse((await harness({})("formations", "--json")).stdout) as {
       formations: unknown[];
     };

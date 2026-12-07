@@ -50,8 +50,23 @@ describe("formation registry", () => {
     expect(new Set(f.slots.map((s) => s.id)).size).toBe(11);
   });
 
-  it("marks no formation verified until checked in-game, and explains disputes", () => {
-    expect(FORMATIONS.some((f) => f.verification === "verified")).toBe(false);
+  it("marks only in-game-checked formations verified, with evidence, and explains disputes", () => {
+    const verified = FORMATIONS.filter((f) => f.verification === "verified");
+    expect(verified.map((f) => f.id)).toEqual(["4-3-3"]);
+    for (const f of verified) expect(f.notes).toMatch(/Web App|in-game/);
+    expect(getFormation("4-3-3")?.slots.map((s) => s.position)).toEqual([
+      "GK",
+      "LB",
+      "CB",
+      "CB",
+      "RB",
+      "CM",
+      "CM",
+      "CM",
+      "LW",
+      "ST",
+      "RW",
+    ]);
     for (const f of FORMATIONS.filter((x) => x.verification === "disputed")) {
       expect(f.notes).toBeTruthy();
     }
@@ -364,6 +379,7 @@ describe("independence from names and external data", () => {
         "leagueId",
         "loan",
         "nationId",
+        "origin",
         "profile",
       ].sort(),
     );

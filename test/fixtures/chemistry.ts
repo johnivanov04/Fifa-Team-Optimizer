@@ -35,6 +35,7 @@ export const UNKNOWN: ChemistryProfile = { classification: "unknown" };
 export function cc(spec: CardSpec = {}): ChemistryCard & { readonly _positions?: string[] } {
   seq++;
   return {
+    origin: "snapshot",
     itemId: spec.itemId ?? 1_000 + seq,
     assetId: spec.assetId ?? 50_000 + seq,
     clubId: spec.club === undefined ? 10_000 + seq : spec.club,

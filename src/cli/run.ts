@@ -575,6 +575,7 @@ async function runChemistry(
           ruleset: { id: FC27_RULESET.id, version: FC27_RULESET.version },
           validation,
           chemistry: result,
+          observedRecords: resolved.observedRecords,
           inGameParityVerified: false,
         },
         null,
@@ -591,6 +592,7 @@ async function runChemistry(
         FC27_RULESET,
         owned,
         snapshot.id,
+        resolved.observedRecords,
       ),
     );
   }

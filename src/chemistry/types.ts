@@ -76,11 +76,20 @@ export type ChemistryProfile =
 
 // --- lineup ----------------------------------------------------------------------
 
+/**
+ * "snapshot": an owned card from an imported club snapshot.
+ * "observed": a card the user recorded by hand (e.g. from an in-game screen)
+ * that is not in any snapshot. It has no item or asset ID.
+ */
+export type CardOrigin = "snapshot" | "observed";
+
 /** The minimal card view the engine needs. */
 export interface ChemistryCard {
-  readonly itemId: number;
-  /** Underlying player identity (two versions of one player share it). */
-  readonly assetId: number;
+  readonly origin: CardOrigin;
+  /** Owned item ID; null only for observed records. */
+  readonly itemId: number | null;
+  /** Underlying player identity (two versions of one player share it); null only for observed records. */
+  readonly assetId: number | null;
   readonly clubId: number | null;
   readonly leagueId: number | null;
   readonly nationId: number | null;
@@ -116,7 +125,11 @@ export interface Manager {
 
 // --- rulesets --------------------------------------------------------------------
 
-export type EvidenceLevel = "official" | "community" | "assumption";
+/**
+ * "observed": reproduced in an in-game validation (see docs/chemistry-rules.md).
+ * Observation covers only the cases exercised; the statement says which.
+ */
+export type EvidenceLevel = "official" | "observed" | "community" | "assumption";
 
 export interface RuleEvidence {
   readonly id: string;
@@ -183,8 +196,10 @@ export interface LinkDetail {
 export interface PlayerChemistryResult {
   readonly slotId: string;
   readonly position: string;
-  /** Null when the slot is empty. */
+  /** Null when the slot is empty or holds an observed record. */
   readonly itemId: number | null;
+  /** Null when the slot is empty. */
+  readonly origin: CardOrigin | null;
   readonly inPosition: boolean;
   readonly classification: ChemistryClassification;
   readonly club: LinkDetail;

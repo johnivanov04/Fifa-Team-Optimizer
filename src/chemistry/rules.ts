@@ -19,17 +19,20 @@ const EA_LAUNCH_NOTES =
 const FIFPLAY = "FIFPlay, FC 27 Chemistry, https://www.fifplay.com/fc-27-chemistry/";
 const TIMESAVER =
   "Timesaver.gg, FC 27 chemistry explained (15 Sep 2026), https://timesaver.gg/blog/fc-27-chemistry-explained-icon-hero-link-changes";
+const INGAME = "In-game validation V1 (FC 27 Web App, 2026-12-06), docs/chemistry-rules.md";
 const EA_FIFA23 =
   "EA, FIFA 23 FUT Chemistry Pitch Notes (reported via search summary; page now redirects)";
 
 export const FC27_RULESET: ChemistryRuleset = {
   id: "fc27",
-  version: "2026-12-05",
+  version: "2026-12-06",
   gameYear: 27,
   thresholds: { club: [2, 4, 7], nation: [2, 5, 8], league: [3, 5, 8] },
   maxPlayerChemistry: 3,
   managerMode: "threshold-count",
-  alternativeManagerMode: "direct-point",
+  // The FC 27 community "flat +1" reading was contradicted in-game (V1-X2);
+  // it remains available as a ManagerMode but is no longer evaluated.
+  alternativeManagerMode: null,
   profiles: {
     standard: STANDARD,
     icon: {
@@ -52,7 +55,9 @@ export const FC27_RULESET: ChemistryRuleset = {
       statement:
         "Club 2/4/7, Nation 2/5/8, League 3/5/8 players for 1/2/3 points; the player counts himself.",
       level: "community",
-      source: `${FIFPLAY}; ${TIMESAVER} (says carried over from FC 26). No FC 27 EA statement found.`,
+      source:
+        `${FIFPLAY}; ${TIMESAVER} (says carried over from FC 26). No FC 27 EA statement found. ` +
+        `Observed points only: club 1→0, 3→+1; league 1→0, 3→+1, 4→+1, 5→+2; nation 1→0, 2→+1, 3→+1 (${INGAME}).`,
       disputed: false,
     },
     {
@@ -67,8 +72,8 @@ export const FC27_RULESET: ChemistryRuleset = {
       id: "out-of-position",
       statement:
         "A player outside his eligible positions gets 0 chemistry and adds nothing to club/league/nation counts.",
-      level: "community",
-      source: FIFPLAY,
+      level: "observed",
+      source: `${FIFPLAY}; observed for two swapped outfielders (club, league and nation removed): ${INGAME}, X1.`,
       disputed: false,
     },
     {
@@ -83,10 +88,12 @@ export const FC27_RULESET: ChemistryRuleset = {
       id: "manager",
       statement:
         "threshold-count: the manager adds one increment to the nation and league counts (EA FIFA 23 wording). " +
-        "direct-point: starters sharing the manager's nation or league get +1, capped at +1 (FC 27 community guides).",
-      level: "community",
-      source: `${EA_FIFA23}; ${FIFPLAY}; ${TIMESAVER}`,
-      disputed: true,
+        "Observed: a league increment crossing a threshold (4→5 → +2), and a nation increment crossing none " +
+        "(2→3, no change). Contradicted: the community 'direct-point' reading (+1 for sharing nation or league). " +
+        "Not yet observed: a nation increment that crosses a threshold; a league increment that crosses none.",
+      level: "observed",
+      source: `${EA_FIFA23}; ${INGAME}, X2. Historical alternative: ${FIFPLAY}; ${TIMESAVER}`,
+      disputed: false,
     },
     {
       id: "icon",
@@ -108,7 +115,7 @@ export const FC27_RULESET: ChemistryRuleset = {
       id: "hall-of-fut",
       statement: "Hall of FUT items follow the same chemistry rules as Heroes.",
       level: "official",
-      source: EA_LAUNCH_NOTES,
+      source: `${EA_LAUNCH_NOTES}. Full chemistry in position and own-league contribution observed: ${INGAME}.`,
       disputed: false,
     },
     {

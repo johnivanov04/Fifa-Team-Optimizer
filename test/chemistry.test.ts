@@ -237,8 +237,20 @@ describe("manager", () => {
       "4-4-2",
       squad(2, () => ({ nation: 50, league: null })),
     );
+  // A ruleset that still evaluates the historical "direct-point" reading, to
+  // keep the dispute-reporting mechanism covered.
+  const WITH_ALT: ChemistryRuleset = { ...FC27_RULESET, alternativeManagerMode: "direct-point" };
 
-  it("threshold-count: the manager adds one increment to nation and league counts", () => {
+  it("FC 27 uses threshold-count and no longer evaluates the contradicted alternative", () => {
+    expect(FC27_RULESET.managerMode).toBe("threshold-count");
+    expect(FC27_RULESET.alternativeManagerMode).toBeNull();
+    expect(FC27_RULESET.evidence.find((e) => e.id === "manager")).toMatchObject({
+      level: "observed",
+      disputed: false,
+    });
+  });
+
+  it("threshold-count: a league increment that crosses a threshold (observed case)", () => {
     // 4 share league 60 (count 4 → +1). Manager league 60 → count 5 → +2.
     const lineup = lineupOf(
       "4-4-2",
@@ -253,22 +265,53 @@ describe("manager", () => {
       managerPoints: 0,
     });
     expect(r.breakdown.leagues[0]).toMatchObject({ id: 60, managerContributes: true });
+    expect(r.provisional).toBe(false);
   });
 
-  it("threshold-count does not help a lone player below the first threshold", () => {
-    // One player in league 70: count 1+1 = 2 < 3 → 0.
+  it("threshold-count: a nation increment that crosses no threshold (observed case)", () => {
+    // Nation pair: count 2 → 3, still +1 each = 2. Not provisional.
+    const r = calc(nationPair(), { nationId: 50, leagueId: null });
+    expect(r.total).toBe(2);
+    expect(r.alternative).toBeNull();
+    expect(r.provisional).toBe(false);
+  });
+
+  it("flags a league increment that crosses no threshold as not yet observed", () => {
+    // One player in league 70: count 1+1 = 2 < 3 → 0 under threshold-count.
+    const r = calc(
+      lineupOf(
+        "4-4-2",
+        squad(1, () => ({ league: 70 })),
+      ),
+      { nationId: null, leagueId: 70 },
+    );
+    expect(r.total).toBe(0);
+    expect(r.provisional).toBe(true);
+    expect(r.assumptions.join(" ")).toMatch(/flat \+1-for-league reading would differ/);
+  });
+
+  it("flags a nation increment that raises a tier as not yet observed", () => {
+    // 4 share nation 90 and league 91: base +1/+1 = 2 each.
+    // Manager 90/91: nation 5 → +2, league 5 → +2 → capped 3 each = 12.
     const lineup = lineupOf(
       "4-4-2",
-      squad(1, () => ({ league: 70 })),
+      squad(4, () => ({ nation: 90, league: 91 })),
     );
-    expect(calc(lineup, { nationId: null, leagueId: 70 }).total).toBe(0);
+    const r = calc(lineup, { nationId: 90, leagueId: 91 });
+    expect(r.total).toBe(12);
+    expect(r.alternative).toBeNull();
+    expect(r.provisional).toBe(true);
+    expect(r.assumptions.join(" ")).toMatch(
+      /nation increment raises a nation tier \(slots GK, LB, LCB, RCB\)/,
+    );
   });
 
-  it("reports the disputed direct-point interpretation when it differs", () => {
-    // Nation pair: count 2 → +1 each = 2. Manager nation 50:
-    //  threshold-count: count 3 → still +1 each = 2
-    //  direct-point:    +1 + 1 = 2 each = 4
-    const r = calc(nationPair(), { nationId: 50, leagueId: null });
+  it("can still report a disputed alternative when a ruleset declares one", () => {
+    // threshold-count: 2; direct-point: +1 + 1 = 2 each = 4.
+    const r = calculateChemistry(nationPair(), {
+      ruleset: WITH_ALT,
+      manager: { nationId: 50, leagueId: null },
+    });
     expect(r.total).toBe(2);
     expect(r.alternative).toEqual({
       managerMode: "direct-point",
@@ -296,19 +339,6 @@ describe("manager", () => {
 
   it("has no alternative and is not provisional without a manager", () => {
     const r = calc(nationPair());
-    expect(r.alternative).toBeNull();
-    expect(r.provisional).toBe(false);
-  });
-
-  it("is not provisional when both manager interpretations agree", () => {
-    // 4 sharing nation & league: base +1/+1 = 2. Threshold: counts 5 → +2/+2 → 3.
-    // Direct: 2 + 1 = 3. Same per player.
-    const lineup = lineupOf(
-      "4-4-2",
-      squad(4, () => ({ nation: 90, league: 91 })),
-    );
-    const r = calc(lineup, { nationId: 90, leagueId: 91 });
-    expect(r.total).toBe(12);
     expect(r.alternative).toBeNull();
     expect(r.provisional).toBe(false);
   });

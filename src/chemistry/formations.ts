@@ -5,8 +5,8 @@
  * FIFPlay's FC 27 formation index (community source). Exact slot layouts
  * could NOT be confirmed from any FC 27 source: FIFPlay shows layouts only as
  * images, and its prose contradicts earlier-edition layouts for several
- * formations. Nothing here is marked "verified" until checked in-game. See
- * docs/chemistry-rules.md for each dispute.
+ * formations. A formation is marked "verified" only after an in-game check
+ * (currently 4-3-3). See docs/chemistry-rules.md for each dispute.
  */
 import { isKnownPosition } from "../domain/player.js";
 import type { Formation, FormationSlot, FormationVerification } from "./types.js";
@@ -30,7 +30,12 @@ const BACK3 = "GK LCB:CB CB RCB:CB";
 const BACK5 = "GK LWB LCB:CB CB RCB:CB RWB";
 
 export const FORMATIONS: readonly Formation[] = [
-  f("4-3-3", `${BACK4} LCM:CM CM RCM:CM LW ST RW`, "community"),
+  f(
+    "4-3-3",
+    `${BACK4} LCM:CM CM RCM:CM LW ST RW`,
+    "verified",
+    "Layout observed in the FC 27 Web App squad screen (validation V1, 2026-12-06): GK, LB, 2 CB, RB, 3 CM, LW, ST, RW.",
+  ),
   f("4-3-3 (2)", `${BACK4} LCM:CM CDM RCM:CM LW ST RW`, "community"),
   f(
     "4-3-3 (3)",

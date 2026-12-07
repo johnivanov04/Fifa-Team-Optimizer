@@ -24,6 +24,7 @@ function randomLineup(seed: number): { lineup: StartingLineup; manager: Manager 
     // Small ID pools so links happen often.
     const eligible = r() < 0.85 ? [slot.position] : [pick(positions)];
     const card: ChemistryCard = {
+      origin: "snapshot",
       itemId: seed * 100 + i,
       assetId: seed * 100 + i,
       clubId: 1 + Math.floor(r() * 4),

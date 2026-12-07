@@ -231,6 +231,7 @@ function score(
       slotId: slot.id,
       position: slot.position,
       itemId: card.itemId,
+      origin: card.origin,
       inPosition,
       classification: card.profile.classification,
       club,
@@ -250,12 +251,15 @@ function score(
     options,
     groupOf,
   );
+  if (manager && managerMode === "threshold-count") {
+    assumptions.push(...managerAssumptions(players, manager, ruleset));
+  }
   const warnings: string[] = [];
   for (const s of starters) {
     if (!s.card) warnings.push(`Slot ${s.slot.id} (${s.slot.position}) is empty.`);
     else if (!s.inPosition) {
       warnings.push(
-        `Slot ${s.slot.id}: item ${String(s.card.itemId)} is out of position for ${s.slot.position} ` +
+        `Slot ${s.slot.id}: ${describeCard(s.card)} is out of position for ${s.slot.position} ` +
           `(eligible: ${s.card.eligiblePositions.join("/") || "none"}); 0 chemistry, no contributions.`,
       );
     }
@@ -316,6 +320,7 @@ function emptySlot(
     slotId,
     position,
     itemId: null,
+    origin: null,
     inPosition: false,
     classification: "unknown",
     club,
@@ -328,6 +333,51 @@ function emptySlot(
     points: 0,
     assumptions: [],
   };
+}
+
+/**
+ * Manager cases not yet reproduced in-game (docs/chemistry-rules.md, V1-X2):
+ * a nation increment that raises a tier, and a league increment that does not
+ * (where a "league-only +1" reading would differ).
+ */
+function managerAssumptions(
+  players: readonly PlayerChemistryResult[],
+  manager: Manager,
+  ruleset: ChemistryRuleset,
+): string[] {
+  const nationRaised: string[] = [];
+  const leagueFlat: string[] = [];
+  for (const p of players) {
+    if (!p.inPosition || p.special !== null) continue;
+    if (manager.nationId !== null && p.nation.id === manager.nationId) {
+      if (tierPoints(p.nation.count - 1, ruleset.thresholds.nation) < p.nation.points) {
+        nationRaised.push(p.slotId);
+      }
+    }
+    if (manager.leagueId !== null && p.league.id === manager.leagueId) {
+      const unchanged =
+        tierPoints(p.league.count - 1, ruleset.thresholds.league) === p.league.points;
+      if (unchanged && p.points < ruleset.maxPlayerChemistry) leagueFlat.push(p.slotId);
+    }
+  }
+  const out: string[] = [];
+  if (nationRaised.length > 0) {
+    out.push(
+      `Manager's nation increment raises a nation tier (slots ${nationRaised.join(", ")}); ` +
+        "this case has not been observed in-game yet.",
+    );
+  }
+  if (leagueFlat.length > 0) {
+    out.push(
+      `Manager shares a league without raising its tier (slots ${leagueFlat.join(", ")}); ` +
+        "a flat +1-for-league reading would differ and has not been excluded in-game.",
+    );
+  }
+  return out;
+}
+
+export function describeCard(card: ChemistryCard): string {
+  return card.itemId === null ? "observed record" : `item ${String(card.itemId)}`;
 }
 
 /** Squad-level assumptions that could change the result. */
@@ -370,6 +420,15 @@ function squadAssumptions(
           "(+1, like a standard card) is an assumption no source confirms.",
       );
     }
+  }
+
+  // Observed records carry only what the user recorded.
+  const observed = contributors.filter((c) => c.origin === "observed");
+  if (observed.length > 0) {
+    out.push(
+      `${String(observed.length)} starter(s) are manually observed records, not snapshot cards; ` +
+        "their club/league/nation values are as recorded, and unknown values are not counted.",
+    );
   }
 
   // Custom boosts are user-declared, not verified rules.

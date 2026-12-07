@@ -2,6 +2,7 @@
  * Lineup validation, kept separate from chemistry scoring: an invalid or
  * out-of-position lineup can still be scored, and its problems reported.
  */
+import { describeCard } from "./engine.js";
 import { validateFormation } from "./formations.js";
 import type { ChemistryCard, StartingLineup } from "./types.js";
 
@@ -24,7 +25,9 @@ export type LineupIssueCode =
   | "LOAN_NOT_ALLOWED"
   | "LOAN_EXPIRED"
   | "LOAN_STATUS_UNKNOWN"
-  | "PLAYER_NOT_FOUND";
+  | "PLAYER_NOT_FOUND"
+  /** A manually observed record: ownership, duplicates and loans cannot be checked. */
+  | "OBSERVED_RECORD";
 
 export interface LineupIssue {
   readonly code: LineupIssueCode;
@@ -81,9 +84,9 @@ export function validateLineup(
     if (!a.card.eligiblePositions.includes(slot.position)) {
       warn(
         "OUT_OF_POSITION",
-        `Item ${String(a.card.itemId)} in ${a.slotId} (${slot.position}) is out of position ` +
+        `${cap(describeCard(a.card))} in ${a.slotId} (${slot.position}) is out of position ` +
           `(eligible: ${a.card.eligiblePositions.join("/") || "none"}).`,
-        { slotId: a.slotId, itemId: a.card.itemId },
+        { slotId: a.slotId, ...idOf(a.card) },
       );
     }
   }
@@ -101,6 +104,14 @@ export function validateLineup(
   const byItem = new Map<number, string>();
   const byAsset = new Map<number, { itemId: number; where: string }>();
   for (const { card, where } of squad) {
+    if (card.itemId === null || card.assetId === null) {
+      warn(
+        "OBSERVED_RECORD",
+        `${where}: manually observed record, not a snapshot card; ownership, duplicate-player ` +
+          "and loan status cannot be checked.",
+      );
+      continue;
+    }
     const prior = byItem.get(card.itemId);
     if (prior !== undefined) {
       err("DUPLICATE_ITEM", `Item ${String(card.itemId)} is used twice (${prior} and ${where}).`, {
@@ -132,6 +143,14 @@ export function validateLineup(
   return { valid: !issues.some((i) => i.severity === "error"), issues };
 }
 
+function idOf(card: ChemistryCard): { itemId?: number } {
+  return card.itemId === null ? {} : { itemId: card.itemId };
+}
+
+function cap(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 function checkLoan(
   card: ChemistryCard,
   where: string,
@@ -141,7 +160,7 @@ function checkLoan(
 ): void {
   const loan = card.loan;
   if (!loan || options.loanPolicy === "allow") return;
-  const id = { itemId: card.itemId };
+  const id = idOf(card);
   if (options.loanPolicy === "disallow") {
     err(
       "LOAN_NOT_ALLOWED",

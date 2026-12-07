@@ -15,17 +15,17 @@ screenshot recognition are not priorities.
 
 ## Roadmap
 
-| Phase | Scope                                   | Status                                  |
-| ----- | --------------------------------------- | --------------------------------------- |
-| 0     | Project foundation and club data parser | Complete                                |
-| 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked     |
-| 2     | Player metadata enrichment              | Engine complete; awaiting licensed data |
-| 3     | Chemistry calculation engine            | Engine complete; awaiting in-game check |
-| 4     | Meta and positional scoring engine      |                                         |
-| 5     | Lineup optimization algorithm           |                                         |
-| 6     | Frontend and user experience            |                                         |
-| 7     | Budget-based transfer recommendations   |                                         |
-| 8     | Testing, deployment and release         |                                         |
+| Phase | Scope                                   | Status                                            |
+| ----- | --------------------------------------- | ------------------------------------------------- |
+| 0     | Project foundation and club data parser | Complete                                          |
+| 1     | Full-club synchronization               | 1A complete; 1B (live sync) blocked               |
+| 2     | Player metadata enrichment              | Engine complete; awaiting licensed data           |
+| 3     | Chemistry calculation engine            | Complete; V1 validated in-game (3 configurations) |
+| 4     | Meta and positional scoring engine      |                                                   |
+| 5     | Lineup optimization algorithm           |                                                   |
+| 6     | Frontend and user experience            |                                                   |
+| 7     | Budget-based transfer recommendations   |                                                   |
+| 8     | Testing, deployment and release         |                                                   |
 
 ## Constraints
 
@@ -278,13 +278,44 @@ the result is provisional. Rarity codes are never used.
 
 `calculateChemistry` scores any lineup, including invalid ones.
 
-**Disputes are calculated, not hidden.** The manager rule is disputed. The
-engine uses `threshold-count` and also calculates `direct-point`. When they
-differ, both totals are reported and the result is provisional.
+**Disputes are calculated, not hidden.**
 
-**Formations carry verification status.** None is `verified`. Six are
+- A ruleset can declare an alternative manager reading. The engine then
+  calculates both and reports both totals whenever they differ.
+- For FC 27, the in-game check V1-X2 supported `threshold-count` and
+  contradicted the community `direct-point` reading. The ruleset (version
+  2026-12-06) therefore evaluates no alternative.
+- The two manager cases not yet observed are flagged per lineup, with the
+  slots named:
+  - a nation increment that raises a tier;
+  - a league increment that does not.
+
+**In-game validation (V1, 2026-12-06).** The engine matched all three
+observed configurations of one squad: 20/33 baseline, 12/33 out of
+position, and 24/33 with a manager.
+
+- Evidence and card identities are local, in `data/validation/`.
+- Anonymized regression fixtures are in `test/chemistryValidation.test.ts`.
+- What this does and does not establish is listed in
+  `docs/chemistry-rules.md` ("Validation results" and "Remaining
+  unverified mechanics").
+
+**Formations carry verification status.** Only 4-3-3 is `verified`
+(observed in-game, V1). Six are
 `disputed` because FC 27 community text contradicts earlier layouts. Lineup
 files may define an inline formation (`user-supplied`).
+
+**Observed records.** A lineup file may contain a starter recorded by hand
+from an in-game screen when the card is not in the snapshot. Such a starter:
+
+- has no item or asset ID;
+- uses only the positions the user observed;
+- takes its club, league and nation from a named snapshot card the user
+  confirmed shares them, or leaves them unknown and uncounted. Raw IDs are
+  never accepted.
+
+These starters are reported separately, validation warns about them, and
+the result is provisional.
 
 **Affiliated clubs** link only through groups supplied with evidence in the
 lineup file. None are built in. Mixed-gender XIs with unmapped clubs are
@@ -422,7 +453,15 @@ in-game (see `docs/chemistry-rules.md`).
    parser.
 9. **Evolutions.** How evolved cards are represented in the payload
    (`resourceId`, extra fields) is unknown until one appears in an export.
-10. **Chemistry rules.** See the disputes in `docs/chemistry-rules.md`:
-    the manager rule, ICON "every league" scope, special-card club
-    contributions, boosted campaign items and the slot layouts of six
-    formations. All are pending the in-game validation lineups A–E.
+10. **Unverified chemistry mechanics.** Listed in `docs/chemistry-rules.md`,
+    "Remaining unverified mechanics". The open items are:
+    - ICON and Hero rules in practice;
+    - affiliated men's/women's clubs;
+    - boosted campaign items;
+    - the untested threshold points;
+    - the 3-point cap;
+    - two manager cases;
+    - substitutes and loans;
+    - 14 formation layouts.
+
+    Lineups A–E remain available for further in-game checks.
