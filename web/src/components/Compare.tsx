@@ -1,0 +1,357 @@
+/**
+ * Comparisons: run objective or tactical-profile variants (one at a time; the
+ * server allows one job), then compare any two lineups in detail.
+ *
+ * Objectives share one scoring model, so their scores are comparable.
+ * Tactical profiles use different scoring models, so their positional scores
+ * and objectives are never compared directly.
+ */
+import { useMemo, useRef, useState } from "react";
+import { api, errorText } from "../api.js";
+import type { CompareSide } from "../lib/compare.js";
+import { fmt1, fmt2, fmt3, OBJECTIVE_LABEL } from "../lib/format.js";
+import { follow, toRequest } from "../lib/jobs.js";
+import { useStore } from "../store.js";
+import type { ClubCardDto, OptimizeRequestDto, ResultRecordDto } from "../types.js";
+import { LineupDiff } from "./LineupDiff.js";
+import { Badge, Banner, Panel, Segmented, Spinner } from "./ui.js";
+
+type Kind = "objectives" | "profiles";
+
+interface Run {
+  readonly key: string;
+  readonly label: string;
+  readonly state: "waiting" | "running" | "done" | "error";
+  readonly record: ResultRecordDto | null;
+  readonly error: string | null;
+}
+
+export interface Candidate {
+  readonly key: string;
+  readonly side: CompareSide;
+}
+
+export function candidatesOf(record: ResultRecordDto, prefix: string): Candidate[] {
+  const out: Candidate[] = [];
+  const base = {
+    profileId: record.profile.id,
+    profileVersion: record.profile.version,
+    profileName: record.profile.name,
+    objective: record.settings.objective,
+    chemistryWeight: record.settings.chemistryWeight,
+  };
+  for (const l of record.lineups) {
+    const tag = record.lineups.length > 1 ? ` #${String(l.rank)}` : "";
+    out.push({
+      key: `${record.id}:${String(l.rank)}:o`,
+      side: { ...base, label: `${prefix}${tag}`, lineup: l.original },
+    });
+    if (l.edited)
+      out.push({
+        key: `${record.id}:${String(l.rank)}:e`,
+        side: { ...base, label: `${prefix}${tag} (edited)`, lineup: l.edited },
+      });
+  }
+  return out;
+}
+
+export function Compare({
+  disabled,
+  record,
+}: {
+  disabled: boolean;
+  record: ResultRecordDto | null;
+}) {
+  const { settings, prefs, snapshotId, meta, refreshResults } = useStore();
+  const [kind, setKind] = useState<Kind>("objectives");
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [aKey, setAKey] = useState("");
+  const [bKey, setBKey] = useState("");
+  const stop = useRef(false);
+  const stopped = () => stop.current;
+  const currentJob = useRef<string | null>(null);
+
+  const variants = useMemo((): {
+    key: string;
+    label: string;
+    patch: Partial<OptimizeRequestDto>;
+  }[] => {
+    if (kind === "objectives")
+      return (["balanced", "quality", "chemistry-first"] as const).map((o) => ({
+        key: o,
+        label: OBJECTIVE_LABEL[o],
+        patch: { objective: o },
+      }));
+    return (meta?.profiles ?? []).map((p) => ({
+      key: p.id,
+      label: p.name,
+      patch: { profileId: p.id },
+    }));
+  }, [kind, meta]);
+
+  const run = async () => {
+    if (!prefs) return;
+    const base = toRequest({ ...settings, count: 1 }, prefs, snapshotId, {
+      purpose: "comparison",
+    });
+    if (typeof base === "string") {
+      setError(base);
+      return;
+    }
+    setError(null);
+    stop.current = false;
+    setRunning(true);
+    const out: Run[] = variants.map((v) => ({
+      key: v.key,
+      label: v.label,
+      state: "waiting",
+      record: null,
+      error: null,
+    }));
+    setRuns([...out]);
+    for (const [i, v] of variants.entries()) {
+      if (stopped()) break;
+      out[i] = { key: v.key, label: v.label, state: "running", record: null, error: null };
+      setRuns([...out]);
+      try {
+        const j = await api.optimize({ ...base, ...v.patch });
+        currentJob.current = j.id;
+        const final = await follow(
+          j.id,
+          () => undefined,
+          () => currentJob.current === j.id,
+        );
+        const rec = final?.result ? await api.result(final.id) : null;
+        out[i] = {
+          key: v.key,
+          label: v.label,
+          state: rec ? "done" : "error",
+          record: rec,
+          error: rec ? null : (final?.error ?? "Stopped before any lineup was found."),
+        };
+      } catch (err) {
+        out[i] = {
+          key: v.key,
+          label: v.label,
+          state: "error",
+          record: null,
+          error: errorText(err),
+        };
+      }
+      setRuns([...out]);
+    }
+    currentJob.current = null;
+    setRunning(false);
+    const done = out.filter((r) => r.record?.lineups[0]);
+    const [first, second] = done;
+    if (first?.record && second?.record) {
+      setAKey(`${first.record.id}:1:o`);
+      setBKey(`${second.record.id}:1:o`);
+    }
+    void refreshResults();
+  };
+
+  const cancel = () => {
+    stop.current = true;
+    const id = currentJob.current;
+    if (id !== null) void api.cancel(id).catch(() => undefined);
+  };
+
+  const candidates = useMemo(() => {
+    const list: Candidate[] = record ? candidatesOf(record, "Current result") : [];
+    for (const r of runs) if (r.record) list.push(...candidatesOf(r.record, r.label));
+    return list;
+  }, [record, runs]);
+  const cards = useMemo(() => {
+    const all: Record<string, ClubCardDto> = { ...(record?.cards ?? {}) };
+    for (const r of runs) Object.assign(all, r.record?.cards ?? {});
+    return all;
+  }, [record, runs]);
+  const a = candidates.find((c) => c.key === aKey);
+  const b = candidates.find((c) => c.key === bKey);
+  const shownKind: Kind = runs.some((r) => r.key === "quality" || r.key === "chemistry-first")
+    ? "objectives"
+    : "profiles";
+  const firstIds = new Set(
+    runs.find((r) => r.record)?.record?.lineups[0]?.original.slots.map((s) => s.itemId) ?? [],
+  );
+
+  return (
+    <Panel
+      title="Compare"
+      actions={
+        <Segmented
+          label="What to run"
+          value={kind}
+          disabled={running}
+          onChange={setKind}
+          options={[
+            { value: "objectives", label: "Objectives" },
+            { value: "profiles", label: "Tactical profiles" },
+          ]}
+        />
+      }
+    >
+      <p className="muted small">
+        {kind === "objectives"
+          ? "Runs balanced, maximum-quality and maximum-chemistry searches with your other settings (one lineup each)."
+          : "Runs one balanced search per tactical profile. Each profile scores players with its own weights."}{" "}
+        Comparison runs are kept but do not replace your main result.
+      </p>
+      <div className="row">
+        {running ? (
+          <>
+            <Spinner label="Comparing…" />
+            <button type="button" className="btn btn-bad" onClick={cancel}>
+              Stop
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void run()}
+            disabled={disabled || !prefs}
+          >
+            Run comparison ({variants.length} searches)
+          </button>
+        )}
+      </div>
+      {error !== null && (
+        <Banner tone="bad" title="Cannot compare">
+          {error}
+        </Banner>
+      )}
+      {runs.length > 0 && (
+        <div className="table-wrap">
+          <table className="table">
+            <caption className="sr-only">Comparison runs</caption>
+            <thead>
+              <tr>
+                <th scope="col">{shownKind === "profiles" ? "Profile" : "Objective"}</th>
+                <th scope="col" className="num">
+                  Chemistry
+                </th>
+                <th scope="col" className="num">
+                  Avg OVR
+                </th>
+                <th scope="col" className="num">
+                  {shownKind === "profiles" ? "Avg score (own scale)" : "Avg score"}
+                </th>
+                {shownKind === "objectives" && (
+                  <th scope="col" className="num">
+                    Balanced value (w=5)
+                  </th>
+                )}
+                <th scope="col" className="num">
+                  Shared with first
+                </th>
+                <th scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {runs.map((r) => {
+                const l = r.record?.lineups[0]?.original;
+                const avgOvr = l
+                  ? l.slots.reduce((n, x) => n + x.rating, 0) / l.slots.length
+                  : null;
+                const status = r.record?.result.status;
+                return (
+                  <tr key={r.key}>
+                    <th scope="row">{r.label}</th>
+                    <td className="num">{l ? `${String(l.chemistry)}/33` : "—"}</td>
+                    <td className="num">{avgOvr === null ? "—" : fmt1(avgOvr)}</td>
+                    <td className={`num${shownKind === "profiles" ? " muted" : ""}`}>
+                      {l ? fmt2(l.meanPositionalScore) : "—"}
+                    </td>
+                    {shownKind === "objectives" && (
+                      <td className="num">
+                        {l ? fmt3(l.meanPositionalScore + (5 * l.chemistry) / 33) : "—"}
+                      </td>
+                    )}
+                    <td className="num">
+                      {l
+                        ? `${String(l.slots.filter((x) => firstIds.has(x.itemId)).length)}/11`
+                        : "—"}
+                    </td>
+                    <td>
+                      {r.state === "waiting" && <span className="muted">Waiting</span>}
+                      {r.state === "running" && <span className="muted">Searching…</span>}
+                      {r.state === "error" && (
+                        <Badge tone="bad" title={r.error ?? "No lineup"}>
+                          No lineup
+                        </Badge>
+                      )}
+                      {r.state === "done" && status && (
+                        <Badge
+                          tone={
+                            status === "optimal" ? "green" : status === "feasible" ? "warn" : "bad"
+                          }
+                        >
+                          {status === "infeasible" ? "no lineup possible" : status}
+                        </Badge>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {shownKind === "profiles" && runs.length > 0 && (
+        <p className="muted small">
+          Profiles use different scoring models, so scores are shown on each profile's own scale and
+          are not compared.
+        </p>
+      )}
+
+      {candidates.length >= 2 && (
+        <section className="pair" aria-label="Compare two lineups">
+          <h3 className="detail-h">Compare two lineups</h3>
+          <div className="grid-2">
+            <label className="field">
+              <span>Lineup A</span>
+              <select
+                value={aKey}
+                onChange={(e) => {
+                  setAKey(e.target.value);
+                }}
+              >
+                <option value="">Choose…</option>
+                {candidates.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.side.label} · {c.side.lineup.chemistry}/33
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>Lineup B</span>
+              <select
+                value={bKey}
+                onChange={(e) => {
+                  setBKey(e.target.value);
+                }}
+              >
+                <option value="">Choose…</option>
+                {candidates.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.side.label} · {c.side.lineup.chemistry}/33
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          {a && b && a.key !== b.key ? (
+            <LineupDiff a={a.side} b={b.side} cards={cards} />
+          ) : (
+            <p className="muted small">Choose two different lineups.</p>
+          )}
+        </section>
+      )}
+    </Panel>
+  );
+}

@@ -282,6 +282,12 @@ and 30 s rows come from the first run (the fix affects only short budgets).
 | 1,000 (3)   | HiGHS  | 93.745 (0.55) | 93.809 (0.25) | **opt** 4.8 s | opt           | opt        |
 |             | B&B    | 93.745 (0.77) | 93.809 (0.71) | (0.71)        | (0.71)        | (0.71)     |
 
+**Branch-and-bound on the larger clubs.** Among the six synthetic 554- and
+1,000-card instances above, branch-and-bound proved optimality for exactly
+**one** within 30 s (554, seed 1, in 10.8 s). The other five ended `feasible`
+at every budget. Checked against the raw benchmark records on 2026-12-07; an
+earlier Phase 5B summary (outside this document) said two, which was wrong.
+
 **Other scenarios (1,000 cards, seed 1; 554 behaves the same or better)**
 
 | Scenario         | HiGHS 5 s        | B&B 5 s       | HiGHS 30 s | B&B 30 s |
@@ -336,6 +342,10 @@ first two well within 10 s.
   alternatives are proven.
 
 ## Execution model and frontend readiness
+
+> Implemented in Phase 6 as described below; see
+> [web-app.md](web-app.md#worker-model-and-cancellation) for the worker,
+> watchdog and measured cancellation behaviour.
 
 **The result exposes:**
 

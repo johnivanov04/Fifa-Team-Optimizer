@@ -51,6 +51,8 @@ export interface HighsSolveOptions {
   readonly initial?: SearchSolution | null;
   readonly signal?: AbortSignal;
   readonly shouldStop?: () => boolean;
+  /** Periodic progress from HiGHS's MIP interrupt callback (nodes, incumbent objective). */
+  readonly onProgress?: (nodes: number, incumbent: number | null) => void;
 }
 
 export interface HighsOutcome {
@@ -425,6 +427,7 @@ export function solveWithHighs(
 
   const solveStart = Date.now();
   let firstFeasibleMs: number | null = null;
+  let lastProgress = 0;
   try {
     const m = highs.createModel(model);
     try {
@@ -443,6 +446,15 @@ export function solveWithHighs(
         },
         6: (e) => {
           if (o.signal?.aborted === true || o.shouldStop?.() === true) e.interrupt();
+          const now = Date.now();
+          if (o.onProgress && now - lastProgress >= 250) {
+            lastProgress = now;
+            const inc = e.data.objective_function_value;
+            o.onProgress(
+              Number(e.data.mip_node_count ?? 0),
+              typeof inc === "number" && Number.isFinite(inc) ? inc : null,
+            );
+          }
           return undefined;
         },
       });

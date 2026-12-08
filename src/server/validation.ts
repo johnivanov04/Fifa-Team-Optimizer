@@ -1,0 +1,98 @@
+/**
+ * Runtime validation of every request body. Unknown keys are rejected.
+ */
+import { z } from "zod";
+import { ClassificationSchema, MAX_BUDGET_MS, MIN_BUDGET_MS } from "./state.js";
+
+const itemId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const slotId = z.string().regex(/^[A-Z]{1,6}$/);
+const id = (re: RegExp) => z.string().regex(re);
+export const SNAPSHOT_ID = /^\d{8}T\d{9}Z-[0-9a-f]{4,16}$/;
+export const JOB_ID = /^[0-9a-f]{16}$/;
+const managerId = z.number().int().nonnegative().max(1_000_000_000).nullable();
+
+export const ManagerSchema = z
+  .strictObject({ nationId: managerId, leagueId: managerId })
+  .nullable();
+
+export const ObjectiveSchema = z.enum(["balanced", "quality", "chemistry-first"]);
+const profileId = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
+const formationId = z.string().regex(/^[0-9A-Za-z() -]{1,20}$/);
+
+export const OptimizeRequestSchema = z.strictObject({
+  snapshotId: id(SNAPSHOT_ID).nullable(),
+  formationIds: z.array(formationId).min(1).max(30),
+  allowUnverified: z.boolean(),
+  profileId,
+  objective: ObjectiveSchema,
+  chemistryWeight: z.number().min(0).max(100),
+  minChemistry: z.number().int().min(0).max(33),
+  includeActiveLoans: z.boolean(),
+  lockedItems: z.array(itemId).max(11),
+  excludedItems: z.array(itemId).max(5_000),
+  positionLocks: z.array(z.strictObject({ itemId, slotId })).max(11),
+  manager: ManagerSchema,
+  count: z.number().int().min(1).max(10),
+  timeLimitMs: z.number().int().min(MIN_BUDGET_MS).max(MAX_BUDGET_MS),
+  strictChemistry: z.boolean(),
+  purpose: z.enum(["main", "comparison"]).default("main"),
+});
+
+const slots = z.array(z.strictObject({ slotId, itemId })).length(11);
+
+export const LineupRequestSchema = z.strictObject({
+  snapshotId: id(SNAPSHOT_ID),
+  formationId,
+  slots,
+  manager: ManagerSchema,
+  profileId,
+  objective: ObjectiveSchema,
+  chemistryWeight: z.number().min(0).max(100),
+});
+
+export const InspectRequestSchema = LineupRequestSchema.extend({
+  slotId,
+  includeActiveLoans: z.boolean(),
+  strictChemistry: z.boolean(),
+  minChemistry: z.number().int().min(0).max(33).optional(),
+  classifications: z
+    .record(z.string().regex(/^\d{1,16}$/), ClassificationSchema)
+    .refine((r) => Object.keys(r).length <= 5_000, "Too many classifications.")
+    .optional(),
+});
+
+const rank = z.number().int().min(1).max(10);
+export const RankRequestSchema = z.strictObject({ rank });
+export const EditRequestSchema = z.strictObject({ rank, slotId, itemId });
+export const ResultInspectRequestSchema = z.strictObject({ rank, slotId });
+
+/** Import file names: a plain base name, no path separators. */
+export const IMPORT_MAX_BYTES = 25 * 1024 * 1024;
+export const ImportRequestSchema = z.strictObject({
+  fileName: z
+    .string()
+    .min(1)
+    .max(120)
+    .regex(/^[\w .()-]+\.json$/i, "File name must be a plain .json file name."),
+  content: z.string().min(2).max(IMPORT_MAX_BYTES),
+  expectedTotal: z.number().int().min(1).max(20_000).nullable(),
+});
+
+export const SaveSquadRequestSchema = z.strictObject({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(60)
+    // Letters, numbers, spaces and simple punctuation only.
+    .regex(/^[\p{L}\p{N} _.,'()#+-]+$/u, "Use letters, numbers, spaces and simple punctuation."),
+  resultId: id(JOB_ID),
+  rank: z.number().int().min(1).max(10),
+});
+
+export function formatZodError(err: z.ZodError): string[] {
+  return err.issues.slice(0, 10).map((i) => {
+    const where = i.path.length > 0 ? i.path.map(String).join(".") : "(body)";
+    return `${where}: ${i.message}`;
+  });
+}

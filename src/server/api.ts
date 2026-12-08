@@ -1,0 +1,512 @@
+/**
+ * HTTP API contract shared by the backend and the web frontend.
+ * Types only (the frontend imports them with `import type`).
+ *
+ * All endpoints are under /api, JSON in and out. State-changing requests must
+ * carry the header `X-FC27-Client: web` and `Content-Type: application/json`.
+ */
+import type {
+  ChemistryClassification,
+  FormationVerification,
+  Manager,
+} from "../chemistry/types.js";
+import type { OptimizationResult, ObjectiveMode } from "../optimizer/types.js";
+import type { PlayerScore } from "../scoring/types.js";
+import type { PlayerChemistryResult } from "../chemistry/types.js";
+
+export const CLIENT_HEADER = "x-fc27-client";
+export const CLIENT_HEADER_VALUE = "web";
+
+/** Classifications a user may declare (after checking the card in-game). */
+export type DeclaredClassification = "standard" | "icon" | "hero" | "hall-of-fut";
+
+export interface SnapshotSummaryDto {
+  readonly id: string;
+  readonly createdAt: string;
+  readonly outcome: "succeeded" | "failed" | "interrupted";
+  readonly complete: boolean;
+  readonly completeness: {
+    readonly status: "complete" | "partial" | "exceeds-expected" | "unknown";
+    readonly expectedTotal: number | null;
+    readonly observed: number;
+    readonly missing: number | null;
+  };
+  readonly playerCount: number;
+  readonly sourceRefs: readonly string[];
+}
+
+export interface StatusDto {
+  readonly liveSync: { readonly available: false; readonly message: string };
+  /** True once at least one import succeeded (the club can be loaded). */
+  readonly hasClub: boolean;
+  readonly latest: SnapshotSummaryDto | null;
+  readonly latestComplete: SnapshotSummaryDto | null;
+  readonly snapshotCount: number;
+  readonly solver: {
+    readonly worker: WorkerStateDto;
+    /** null until the worker has started and tried to load HiGHS. */
+    readonly highsAvailable: boolean | null;
+    readonly activeJobId: string | null;
+  };
+}
+
+export type WorkerStateDto = "not-started" | "initializing" | "ready" | "busy" | "restarting";
+
+export interface CodeDto {
+  readonly code: number;
+  /** Verified label, or null when the code has no verified mapping. */
+  readonly label: string | null;
+}
+
+export interface PositionScoreDto {
+  readonly position: string;
+  readonly score: number;
+}
+
+export interface ClubCardDto {
+  readonly itemId: number;
+  /** Local card reference shown when no verified name exists. */
+  readonly ref: string;
+  /** Verified name only; null when unknown (never guessed). */
+  readonly name: string | null;
+  readonly rating: number;
+  readonly preferred: string;
+  readonly alternates: readonly string[];
+  readonly eligible: readonly string[];
+  readonly isGoalkeeper: boolean;
+  readonly specialVersion: boolean;
+  readonly face: readonly { readonly label: string; readonly value: number }[];
+  readonly clubId: number | null;
+  readonly leagueId: number | null;
+  readonly nationId: number | null;
+  readonly tradeability: "tradeable" | "untradeable" | "unknown";
+  readonly loan: {
+    readonly matchesRemaining: number | null;
+    readonly expiresAt: string | null;
+  } | null;
+  readonly playStyles: readonly CodeDto[];
+  readonly playStylesPlus: readonly CodeDto[];
+  readonly rolesPlus: readonly CodeDto[];
+  readonly rolesPlusPlus: readonly CodeDto[];
+  readonly skillMovesCode: number | null;
+  readonly weakFootCode: number | null;
+  readonly classification: ChemistryClassification;
+  /** Baseline positional scores for every eligible position (selected profile). */
+  readonly scores: readonly PositionScoreDto[];
+  readonly bestScore: PositionScoreDto | null;
+  /** Fraction of scoring components with data (0-1). */
+  readonly coverage: number;
+  readonly locked: boolean;
+  readonly excluded: boolean;
+  /** Face-attribute labels that contribute most to the best positional score. */
+  readonly keyAttributes: readonly string[];
+  /**
+   * Reserved for licensed images, club badges and nation identifiers. Always
+   * null until an authorized source exists; nothing is fetched or guessed.
+   */
+  readonly media: {
+    readonly portraitUrl: null;
+    readonly clubBadgeUrl: null;
+    readonly nationFlagUrl: null;
+  };
+}
+
+export interface OverviewDto {
+  readonly imported: number;
+  readonly expectedTotal: number | null;
+  readonly completenessStatus: SnapshotSummaryDto["completeness"]["status"];
+  readonly complete: boolean;
+  readonly lastImportAt: string | null;
+  readonly positions: readonly { readonly position: string; readonly count: number }[];
+  readonly ratings: readonly { readonly rating: number; readonly count: number }[];
+  readonly tradeable: number;
+  readonly untradeable: number;
+  readonly tradeabilityUnknown: number;
+  readonly loans: number;
+  readonly specialVersions: number;
+  readonly metadata: {
+    readonly meanCoverage: number;
+    readonly verifiedNames: number;
+    readonly resolvedCodes: number;
+    readonly totalCodes: number;
+  };
+  readonly declaredClassifications: number;
+}
+
+export interface ClubDto {
+  readonly snapshot: SnapshotSummaryDto;
+  readonly profileId: string;
+  readonly cards: readonly ClubCardDto[];
+  readonly overview: OverviewDto;
+}
+
+export interface PositionLockDto {
+  readonly itemId: number;
+  readonly slotId: string;
+}
+
+export interface FormationLockDto {
+  readonly formationId: string;
+  readonly slotId: string;
+  readonly itemId: number;
+}
+
+export interface PreferencesDto {
+  readonly locked: readonly number[];
+  readonly excluded: readonly number[];
+  /** Cards locked into a specific slot of a formation, for future optimizations. */
+  readonly positionLocks: readonly FormationLockDto[];
+  readonly classifications: Readonly<Record<string, DeclaredClassification>>;
+  readonly budgets: {
+    readonly quick: number;
+    readonly standard: number;
+    readonly thorough: number;
+  };
+}
+
+export interface FormationDto {
+  readonly id: string;
+  readonly verification: FormationVerification;
+  readonly notes: string | null;
+  readonly slots: readonly { readonly id: string; readonly position: string }[];
+}
+
+export interface ProfileDto {
+  readonly id: string;
+  readonly version: string;
+  readonly name: string;
+  readonly description: string;
+}
+
+export interface MetaDto {
+  readonly formations: readonly FormationDto[];
+  readonly profiles: readonly ProfileDto[];
+  readonly ruleset: { readonly id: string; readonly version: string };
+}
+
+export interface OptimizeRequestDto {
+  readonly snapshotId: string | null;
+  readonly formationIds: readonly string[];
+  readonly allowUnverified: boolean;
+  readonly profileId: string;
+  readonly objective: ObjectiveMode;
+  readonly chemistryWeight: number;
+  readonly minChemistry: number;
+  readonly includeActiveLoans: boolean;
+  readonly lockedItems: readonly number[];
+  readonly excludedItems: readonly number[];
+  readonly positionLocks: readonly PositionLockDto[];
+  readonly manager: Manager | null;
+  readonly count: number;
+  readonly timeLimitMs: number;
+  readonly strictChemistry: boolean;
+  /** "comparison" runs are persisted but never become the "most recent result". */
+  readonly purpose?: "main" | "comparison";
+}
+
+export type JobState =
+  | "queued"
+  | "initializing"
+  | "running"
+  | "finished"
+  | "cancelled"
+  | "failed"
+  /** The worker did not stop cooperatively and was terminated; no lineup. */
+  | "terminated";
+
+export interface JobProgressDto {
+  readonly formationId: string;
+  readonly nodes: number;
+  readonly incumbent: number | null;
+}
+
+export interface JobDto {
+  readonly id: string;
+  readonly state: JobState;
+  readonly createdAt: string;
+  readonly elapsedMs: number;
+  readonly budgetMs: number;
+  readonly cancelRequested: boolean;
+  /** "user": cancelled; "budget-overrun": the emergency watchdog stepped in. */
+  readonly stopReason: "user" | "budget-overrun" | null;
+  readonly progress: JobProgressDto | null;
+  readonly result: OptimizationViewDto | null;
+  readonly error: string | null;
+}
+
+export interface OptimizationViewDto extends OptimizationResult {
+  readonly jobId: string;
+  readonly snapshotId: string;
+  readonly settings: OptimizeRequestDto;
+  readonly profile: ProfileDto;
+  readonly ruleset: { readonly id: string; readonly version: string };
+  /** Card references for every card appearing in the lineups (display only). */
+  readonly cards: Readonly<Record<string, ClubCardDto>>;
+}
+
+export interface RecentOptimizationDto {
+  readonly jobId: string;
+  readonly at: string;
+  readonly formationId: string | null;
+  readonly profileId: string;
+  readonly objective: ObjectiveMode;
+  readonly status: OptimizationResult["status"];
+  readonly solver: OptimizationResult["solver"];
+  readonly chemistry: number | null;
+  readonly meanPositionalScore: number | null;
+  readonly objectiveValue: number | null;
+}
+
+export interface LineupSlotRef {
+  readonly slotId: string;
+  readonly itemId: number;
+}
+
+export interface LineupRequestDto {
+  readonly snapshotId: string;
+  readonly formationId: string;
+  readonly slots: readonly LineupSlotRef[];
+  readonly manager: Manager | null;
+  readonly profileId: string;
+  readonly objective: ObjectiveMode;
+  readonly chemistryWeight: number;
+}
+
+export interface LineupMetricsDto {
+  readonly meanPositionalScore: number;
+  readonly chemistry: number;
+  readonly objective: number;
+  readonly perSlot: readonly {
+    readonly slotId: string;
+    readonly score: number | null;
+    readonly chemistry: number;
+  }[];
+  readonly provisional: boolean;
+  readonly assumptions: readonly string[];
+  readonly valid: boolean;
+  readonly issues: readonly string[];
+}
+
+export interface InspectRequestDto extends LineupRequestDto {
+  readonly slotId: string;
+  /** Rules used to decide which replacements are allowed. */
+  readonly includeActiveLoans: boolean;
+  readonly strictChemistry: boolean;
+  readonly minChemistry?: number;
+  /** Classifications to evaluate with (e.g. a saved squad's); default: current declarations. */
+  readonly classifications?: Readonly<Record<string, DeclaredClassification>>;
+}
+
+export interface AlternativeDto {
+  readonly card: ClubCardDto;
+  readonly score: number;
+  readonly deltaMean: number;
+  readonly deltaChemistry: number;
+  readonly deltaObjective: number;
+  /** Why this card cannot replace the current one, or null when it can. */
+  readonly blocked: string | null;
+}
+
+export interface InspectDto {
+  readonly card: ClubCardDto;
+  readonly slotId: string;
+  readonly position: string;
+  readonly score: PlayerScore;
+  readonly chemistry: PlayerChemistryResult;
+  readonly lineup: LineupMetricsDto;
+  /** Eligible replacements, strongest first, with whole-squad effects recalculated. */
+  readonly alternatives: readonly AlternativeDto[];
+  /** Number of eligible cards for the position not in the XI (the list may be capped). */
+  readonly eligibleCount: number;
+}
+
+/** "edited": changed by hand; never carries an optimality claim. */
+export type LineupOptimality = "optimal" | "feasible" | "edited";
+
+export interface DisplaySlotDto {
+  readonly slotId: string;
+  readonly position: string;
+  readonly itemId: number;
+  readonly rating: number;
+  readonly positionalScore: number;
+  /** Rank among eligible cards for the position (solver lineups only). */
+  readonly positionalRank: number | null;
+  readonly chemistry: number;
+  readonly classification: ChemistryClassification;
+  readonly loan: boolean;
+  readonly why: string | null;
+  /** True when this slot differs from the solver's lineup. */
+  readonly edited: boolean;
+}
+
+/** A lineup as displayed: either the solver's output or a manual edit of it. */
+export interface DisplayLineupDto {
+  readonly rank: number;
+  readonly origin: "solver" | "edited";
+  readonly optimality: LineupOptimality;
+  readonly formation: {
+    readonly id: string;
+    readonly verification: FormationVerification;
+    readonly notes: string | null;
+  };
+  readonly manager: Manager | null;
+  readonly slots: readonly DisplaySlotDto[];
+  readonly meanPositionalScore: number;
+  readonly chemistry: number;
+  readonly objective: number;
+  readonly objectiveDescription: string;
+  readonly profileId: string;
+  readonly profileVersion: string;
+  readonly chemistryProvisional: boolean;
+  readonly chemistryAssumptions: readonly string[];
+  readonly valid: boolean;
+  readonly issues: readonly string[];
+  readonly notes: readonly string[];
+}
+
+export interface EditStepDto {
+  readonly slotId: string;
+  readonly fromItemId: number;
+  readonly toItemId: number;
+  readonly at: string;
+}
+
+export interface ResultLineupDto {
+  readonly rank: number;
+  /** The solver's lineup with its original optimality claim. */
+  readonly original: DisplayLineupDto;
+  /** The current manual edit, or null when unedited (or edited back to the original). */
+  readonly edited: DisplayLineupDto | null;
+  readonly steps: readonly EditStepDto[];
+}
+
+/** A completed optimization, persisted locally with any manual changes. */
+export interface ResultRecordDto {
+  readonly id: string;
+  /** Chemistry scope key: snapshot, formation, hard constraints and declarations (see summaries). */
+  readonly chemistryScope: string;
+  /** Classifications declared when this result was generated; its chemistry uses these. */
+  readonly classifications: Readonly<Record<string, DeclaredClassification>> | null;
+  readonly savedAt: string;
+  readonly snapshotId: string;
+  readonly settings: OptimizeRequestDto;
+  readonly profile: ProfileDto;
+  readonly ruleset: { readonly id: string; readonly version: string };
+  /** The original solver result, unchanged. */
+  readonly result: OptimizationViewDto;
+  readonly lineups: readonly ResultLineupDto[];
+  /** Display data for every card in the original or edited lineups. */
+  readonly cards: Readonly<Record<string, ClubCardDto>>;
+  readonly snapshot: {
+    readonly createdAt: string | null;
+    readonly complete: boolean;
+    /** Set when a newer successful import exists. */
+    readonly newerSnapshotAt: string | null;
+  };
+}
+
+export interface ResultSummaryDto {
+  readonly id: string;
+  readonly savedAt: string;
+  readonly snapshotId: string;
+  readonly profileName: string;
+  readonly objective: ObjectiveMode;
+  readonly minChemistry: number;
+  readonly purpose: "main" | "comparison";
+  readonly status: OptimizationResult["status"];
+  readonly formationId: string | null;
+  readonly chemistry: number | null;
+  readonly objectiveValue: number | null;
+  readonly edited: boolean;
+  /**
+   * Results with the same scope share the snapshot, formation(s), locks,
+   * exclusions, loan and strict settings, manager and declared classifications,
+   * so their chemistry is directly comparable (profile and objective do not
+   * affect chemistry). Empty-scope ("unknown") results never match.
+   */
+  readonly chemistryScope: string;
+  /** Human-readable description of the scope. */
+  readonly scopeText: string;
+}
+
+export interface EditRequestDto {
+  readonly rank: number;
+  readonly slotId: string;
+  readonly itemId: number;
+}
+
+export interface RankRequestDto {
+  readonly rank: number;
+}
+
+export interface ResultInspectRequestDto {
+  readonly rank: number;
+  readonly slotId: string;
+}
+
+export interface SavedSquadSummaryDto {
+  readonly id: string;
+  readonly name: string;
+  readonly savedAt: string;
+  readonly snapshotId: string;
+  readonly formationId: string;
+  readonly profile: ProfileDto;
+  readonly ruleset: { readonly id: string; readonly version: string };
+  readonly chemistry: number;
+  readonly meanPositionalScore: number;
+  readonly objective: number;
+  readonly optimality: LineupOptimality;
+  readonly origin: "solver" | "edited";
+}
+
+export interface SavedSquadDto extends SavedSquadSummaryDto {
+  readonly settings: OptimizeRequestDto;
+  readonly lineup: DisplayLineupDto;
+  /** For edited squads: the solver lineup they started from, and the changes made. */
+  readonly originalLineup: DisplayLineupDto | null;
+  readonly edits: readonly EditStepDto[];
+  readonly resultId: string | null;
+  /** Classifications declared when the lineup was generated (null for older squads). */
+  readonly classifications: Readonly<Record<string, DeclaredClassification>> | null;
+  readonly cards: Readonly<Record<string, ClubCardDto>>;
+  /** Presence of the squad's cards in current snapshots. */
+  readonly presence: {
+    readonly latestCompleteId: string | null;
+    readonly removed: readonly number[];
+    readonly notSeenInLatestPartial: readonly number[];
+    readonly message: string;
+  };
+}
+
+export interface ImportRequestDto {
+  readonly fileName: string;
+  readonly content: string;
+  readonly expectedTotal: number | null;
+}
+
+export interface ImportResultDto {
+  readonly snapshot: SnapshotSummaryDto;
+  readonly outcome: "succeeded" | "failed" | "interrupted";
+  readonly imported: number;
+  readonly rejected: number;
+  readonly errors: readonly string[];
+}
+
+export interface ApiError {
+  readonly error: string;
+  readonly details?: readonly string[];
+}
+
+export interface SaveSquadRequestDto {
+  readonly name: string;
+  /** Persisted result (the job ID). The current lineup, edited or not, is saved. */
+  readonly resultId: string;
+  /** 1-based rank of the lineup within the result. */
+  readonly rank: number;
+}
+
+export interface SnapshotsDto {
+  readonly snapshots: readonly SnapshotSummaryDto[];
+  /** Store files that could not be read (names only). */
+  readonly problems: readonly string[];
+}

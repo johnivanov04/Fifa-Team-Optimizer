@@ -1,0 +1,1012 @@
+/**
+ * Application service behind the HTTP API. Owns the snapshot store, local
+ * state and the optimization job manager. Request bodies arrive here already
+ * parsed as JSON but unvalidated; every method validates its own input.
+ */
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { getFormation, FORMATIONS } from "../chemistry/formations.js";
+import { FC27_RULESET } from "../chemistry/rules.js";
+import type { ChemistryProfile, Formation } from "../chemistry/types.js";
+import type { EnrichedPlayer } from "../enrichment/enrich.js";
+import type { MetadataCatalog } from "../metadata/catalog.js";
+import { LocalFileProvider } from "../providers/localFile.js";
+import { getScoringProfile, SCORING_PROFILES } from "../scoring/profiles.js";
+import type { ScoringProfile } from "../scoring/types.js";
+import { isCompleteSnapshot, type ClubSnapshot } from "../snapshots/snapshot.js";
+import { SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
+import { syncToStore } from "../sync/sync.js";
+import type { RecommendedLineup } from "../optimizer/types.js";
+import type {
+  ClubCardDto,
+  ClubDto,
+  DeclaredClassification,
+  DisplayLineupDto,
+  ImportResultDto,
+  InspectDto,
+  JobDto,
+  LineupMetricsDto,
+  LineupSlotRef,
+  MetaDto,
+  OptimizationViewDto,
+  OptimizeRequestDto,
+  PreferencesDto,
+  ProfileDto,
+  RecentOptimizationDto,
+  ResultLineupDto,
+  ResultRecordDto,
+  ResultSummaryDto,
+  SavedSquadDto,
+  SavedSquadSummaryDto,
+  SnapshotsDto,
+  StatusDto,
+} from "./api.js";
+import { buildCards, buildOverview, loadLocalCatalog, snapshotSummary } from "./club.js";
+import { BusyError, JobManager, type JobManagerOptions, type JobRecord } from "./jobs.js";
+import {
+  applyReplacement,
+  displayEdited,
+  displayFromSolver,
+  evaluate,
+  inspect,
+  LineupRequestError,
+  replaySteps,
+  slotsOf,
+  type LineupContext,
+  type ReplacementRules,
+  type SlotInspection,
+} from "./lineupService.js";
+import {
+  AppState,
+  isValidResultId,
+  PreferencesSchema,
+  type StoredResult,
+  type StoredSquad,
+} from "./state.js";
+import {
+  EditRequestSchema,
+  formatZodError,
+  ImportRequestSchema,
+  InspectRequestSchema,
+  JOB_ID,
+  LineupRequestSchema,
+  OptimizeRequestSchema,
+  RankRequestSchema,
+  ResultInspectRequestSchema,
+  SaveSquadRequestSchema,
+  SNAPSHOT_ID,
+} from "./validation.js";
+import type { JobInput } from "./workerProtocol.js";
+import type { z } from "zod";
+
+export class HttpError extends Error {
+  override readonly name = "HttpError";
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly details: readonly string[] = [],
+  ) {
+    super(message);
+  }
+}
+
+export const LIVE_SYNC_MESSAGE =
+  "Only local imports are supported. Automatic sync is pending an authorized integration; " +
+  "this app never contacts EA or FUT.GG and never asks for credentials.";
+
+function parse<S extends z.ZodType>(schema: S, body: unknown): z.infer<S> {
+  const r = schema.safeParse(body);
+  if (!r.success) throw new HttpError(400, "Invalid request.", formatZodError(r.error));
+  return r.data;
+}
+
+function profileDto(p: ScoringProfile): ProfileDto {
+  return { id: p.id, version: p.version, name: p.name, description: p.description };
+}
+
+const RULESET = { id: FC27_RULESET.id, version: FC27_RULESET.version } as const;
+
+interface ClubView {
+  readonly snapshot: ClubSnapshot;
+  readonly cards: readonly ClubCardDto[];
+  readonly byId: ReadonlyMap<number, ClubCardDto>;
+  readonly enriched: readonly EnrichedPlayer[];
+}
+
+type Declarations = Readonly<Record<string, DeclaredClassification>>;
+
+/** Same snapshot, formation(s), hard constraints, manager and declarations ⇒ comparable chemistry. */
+function chemistryScope(r: StoredResult): string {
+  if (!r.classifications) return `unknown:${r.id}`; // older record: never matches another
+  const st = r.settings;
+  const num = (xs: readonly number[]) => [...xs].sort((a, b) => a - b);
+  const key = JSON.stringify([
+    r.snapshotId,
+    [...st.formationIds].sort(),
+    num(st.lockedItems),
+    num(st.excludedItems),
+    st.positionLocks.map((l) => `${l.slotId}=${String(l.itemId)}`).sort(),
+    st.includeActiveLoans,
+    st.strictChemistry,
+    st.manager,
+    Object.entries(r.classifications).sort(([a], [b]) => a.localeCompare(b)),
+  ]);
+  return createHash("sha256").update(key).digest("hex").slice(0, 16);
+}
+
+function scopeText(st: OptimizeRequestDto): string {
+  const parts = [
+    st.formationIds.join(", "),
+    st.includeActiveLoans ? "active loans allowed" : "loans excluded",
+  ];
+  const n = st.lockedItems.length + st.excludedItems.length + st.positionLocks.length;
+  parts.push(
+    n === 0
+      ? "no locks or exclusions"
+      : `${String(st.lockedItems.length)} locked, ${String(st.positionLocks.length)} slot-locked, ${String(st.excludedItems.length)} excluded`,
+  );
+  if (st.strictChemistry) parts.push("declared classifications only");
+  if (st.manager) parts.push("with a manager");
+  return parts.join(" · ");
+}
+
+interface JobContext {
+  readonly settings: OptimizeRequestDto;
+  readonly snapshotId: string;
+  readonly profile: ScoringProfile;
+  readonly classifications: Declarations;
+  view: Promise<OptimizationViewDto> | null;
+}
+
+export interface AppOptions {
+  readonly dataDir: string;
+  readonly jobs: Omit<JobManagerOptions, "onFinished">;
+  readonly now?: () => Date;
+}
+
+export class App {
+  readonly store: SnapshotStore;
+  readonly state: AppState;
+  readonly jobs: JobManager;
+  readonly #dataDir: string;
+  readonly #now: () => Date;
+  #catalog: Promise<MetadataCatalog> | null = null;
+  #importing = false;
+  readonly #clubCache = new Map<string, ClubView>();
+  readonly #jobCtx = new Map<string, JobContext>();
+  /** Pending result writes, so a read right after a job finishes sees the record. */
+  readonly #persisting = new Map<string, Promise<void>>();
+  /** Serializes read-modify-write of result records (edits, undo, restore). */
+  #resultQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(options: AppOptions) {
+    this.#dataDir = options.dataDir;
+    this.#now = options.now ?? (() => new Date());
+    this.store = new SnapshotStore(join(options.dataDir, "snapshots"));
+    this.state = new AppState(options.dataDir);
+    this.jobs = new JobManager({
+      ...options.jobs,
+      onFinished: (job) => {
+        void this.#onJobFinished(job);
+      },
+    });
+  }
+
+  // --- status and metadata ---------------------------------------------------------
+
+  async status(): Promise<StatusDto> {
+    const { snapshots } = await this.store.list();
+    const latest = snapshots.at(-1);
+    const latestComplete = snapshots.filter(isCompleteSnapshot).at(-1);
+    return {
+      liveSync: { available: false, message: LIVE_SYNC_MESSAGE },
+      hasClub: snapshots.some((x) => x.outcome === "succeeded"),
+      latest: latest ? snapshotSummary(latest) : null,
+      latestComplete: latestComplete ? snapshotSummary(latestComplete) : null,
+      snapshotCount: snapshots.length,
+      solver: {
+        worker: this.jobs.state(),
+        highsAvailable: this.jobs.highsInfo.available,
+        activeJobId: this.jobs.activeJobId(),
+      },
+    };
+  }
+
+  meta(): MetaDto {
+    return {
+      formations: FORMATIONS.map((f) => ({
+        id: f.id,
+        verification: f.verification,
+        notes: f.notes ?? null,
+        slots: f.slots.map((s) => ({ id: s.id, position: s.position })),
+      })),
+      profiles: SCORING_PROFILES.map(profileDto),
+      ruleset: RULESET,
+    };
+  }
+
+  async snapshots(): Promise<SnapshotsDto> {
+    const { snapshots, problems } = await this.store.list();
+    return {
+      snapshots: snapshots.map(snapshotSummary).reverse(),
+      problems: problems.map((p) => p.file),
+    };
+  }
+
+  // --- club ------------------------------------------------------------------------
+
+  async #resolveSnapshot(id: string | null): Promise<ClubSnapshot> {
+    if (id !== null) {
+      if (!SNAPSHOT_ID.test(id)) throw new HttpError(400, "Invalid snapshot ID.");
+      try {
+        return await this.store.load(id);
+      } catch (err) {
+        if (err instanceof SnapshotNotFoundError) throw new HttpError(404, "Snapshot not found.");
+        throw err;
+      }
+    }
+    const { snapshots } = await this.store.list();
+    const pick =
+      snapshots.filter(isCompleteSnapshot).at(-1) ??
+      snapshots.filter((s) => s.outcome === "succeeded").at(-1);
+    if (!pick) throw new HttpError(404, "No club has been imported yet.");
+    return this.store.load(pick.id);
+  }
+
+  #profile(id: string): ScoringProfile {
+    const p = getScoringProfile(id);
+    if (!p) throw new HttpError(400, `Unknown tactical profile "${id}".`);
+    return p;
+  }
+
+  async #clubView(snapshotId: string | null, profile: ScoringProfile): Promise<ClubView> {
+    const snapshot = await this.#resolveSnapshot(snapshotId);
+    const prefs = await this.state.preferences();
+    const key = JSON.stringify([snapshot.id, profile.id, prefs]);
+    const hit = this.#clubCache.get(key);
+    if (hit) return hit;
+    this.#catalog ??= loadLocalCatalog(this.#dataDir);
+    const catalog = await this.#catalog;
+    const { cards, enriched } = buildCards(snapshot, catalog, { profile, prefs });
+    const view: ClubView = {
+      snapshot,
+      cards,
+      enriched,
+      byId: new Map(cards.map((c) => [c.itemId, c])),
+    };
+    if (this.#clubCache.size >= 8) this.#clubCache.clear();
+    this.#clubCache.set(key, view);
+    return view;
+  }
+
+  async club(snapshotId: string | null, profileId: string): Promise<ClubDto> {
+    const profile = this.#profile(profileId);
+    const v = await this.#clubView(snapshotId, profile);
+    return {
+      snapshot: snapshotSummary(v.snapshot),
+      profileId: profile.id,
+      cards: v.cards,
+      overview: buildOverview(v.snapshot, v.cards, v.enriched),
+    };
+  }
+
+  async importClub(body: unknown): Promise<ImportResultDto> {
+    const req = parse(ImportRequestSchema, body);
+    if (this.#importing) throw new HttpError(409, "Another import is in progress.");
+    this.#importing = true;
+    try {
+      const provider = new LocalFileProvider({
+        paths: [req.fileName],
+        // The uploaded text stands in for the file; no filesystem path is read.
+        readFile: () => Promise.resolve(req.content),
+      });
+      const run = await syncToStore(
+        provider,
+        this.store,
+        req.expectedTotal === null ? {} : { expectedTotal: req.expectedTotal },
+        { now: this.#now },
+      );
+      const s = run.snapshot;
+      const errors = [
+        ...(s.error ? [s.error.message] : []),
+        ...s.diagnostics
+          .filter((d) => d.severity === "error")
+          .slice(0, 10)
+          .map((d) => `${d.code}: ${d.message}`),
+      ];
+      return {
+        snapshot: snapshotSummary(s),
+        outcome: s.outcome,
+        imported: s.players.length,
+        rejected: s.rejectedItemIds.length,
+        errors,
+      };
+    } finally {
+      this.#importing = false;
+    }
+  }
+
+  // --- preferences -----------------------------------------------------------------
+
+  preferences(): Promise<PreferencesDto> {
+    return this.state.preferences();
+  }
+
+  async savePreferences(body: unknown): Promise<PreferencesDto> {
+    const p = parse(PreferencesSchema, body);
+    const both = p.locked.filter((id) => p.excluded.includes(id));
+    if (both.length > 0) throw new HttpError(400, "A card cannot be both locked and excluded.");
+    const seen = new Set<string>();
+    for (const l of p.positionLocks) {
+      if (p.excluded.includes(l.itemId))
+        throw new HttpError(400, "A card cannot be both locked to a slot and excluded.");
+      for (const key of [
+        `${l.formationId}|slot|${l.slotId}`,
+        `${l.formationId}|item|${String(l.itemId)}`,
+      ]) {
+        if (seen.has(key))
+          throw new HttpError(400, `Conflicting position locks in ${l.formationId}.`);
+        seen.add(key);
+      }
+    }
+    return this.state.savePreferences(p);
+  }
+
+  #declared(prefs: Pick<PreferencesDto, "classifications">): Map<number, ChemistryProfile> {
+    return new Map(
+      Object.entries(prefs.classifications).map(([id, c]) => [
+        Number(id),
+        { classification: c, basis: "declared" as const },
+      ]),
+    );
+  }
+
+  // --- optimization ----------------------------------------------------------------
+
+  async optimize(body: unknown): Promise<JobDto> {
+    const req = parse(OptimizeRequestSchema, body);
+    const profile = this.#profile(req.profileId);
+    const formations: Formation[] = req.formationIds.map((id) => {
+      const f = getFormation(id);
+      if (!f) throw new HttpError(400, `Unknown formation "${id}".`);
+      if (f.verification !== "verified" && !req.allowUnverified)
+        throw new HttpError(
+          400,
+          `Formation ${id} has an unverified (${f.verification}) layout. Enable unverified formations to use it.`,
+        );
+      return f;
+    });
+    const snapshot = await this.#resolveSnapshot(req.snapshotId);
+    const prefs = await this.state.preferences();
+    const input: JobInput = {
+      players: snapshot.players,
+      classifications: Object.entries(prefs.classifications).map(
+        ([id, c]) => [Number(id), c] as const,
+      ),
+      formations,
+      profileId: profile.id,
+      objective: req.objective,
+      chemistryWeight: req.chemistryWeight,
+      minChemistry: req.minChemistry,
+      loanPolicy: req.includeActiveLoans ? "active" : "exclude",
+      lockedItems: req.lockedItems,
+      excludedItems: req.excludedItems,
+      positionLocks: req.positionLocks,
+      managers: [req.manager],
+      count: req.count,
+      timeLimitMs: req.timeLimitMs,
+      strictChemistry: req.strictChemistry,
+      club: {
+        observed: snapshot.completeness.observed,
+        expectedTotal: snapshot.completeness.expectedTotal,
+      },
+      nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
+    };
+    let job: JobRecord;
+    try {
+      job = this.jobs.submit(input);
+    } catch (err) {
+      if (err instanceof BusyError) throw new HttpError(409, err.message);
+      throw err;
+    }
+    this.#jobCtx.set(job.id, {
+      settings: { ...req, snapshotId: snapshot.id },
+      snapshotId: snapshot.id,
+      profile,
+      classifications: { ...prefs.classifications },
+      view: null,
+    });
+    for (const id of this.#jobCtx.keys()) {
+      if (!this.jobs.get(id)) this.#jobCtx.delete(id);
+    }
+    return this.#jobDto(job);
+  }
+
+  async job(id: string): Promise<JobDto> {
+    if (!JOB_ID.test(id)) throw new HttpError(400, "Invalid job ID.");
+    const job = this.jobs.get(id);
+    if (!job) throw new HttpError(404, "Job not found (jobs are kept in memory only).");
+    return this.#jobDto(job);
+  }
+
+  async cancel(id: string): Promise<JobDto> {
+    if (!JOB_ID.test(id)) throw new HttpError(400, "Invalid job ID.");
+    const job = this.jobs.cancel(id);
+    if (!job) throw new HttpError(404, "Job not found.");
+    return this.#jobDto(job);
+  }
+
+  async #jobDto(job: JobRecord): Promise<JobDto> {
+    const ctx = this.#jobCtx.get(job.id);
+    let result: OptimizationViewDto | null = null;
+    if (job.result && ctx) {
+      ctx.view ??= this.#buildView(job, ctx);
+      result = await ctx.view;
+    }
+    const end = job.finishedAt ?? Date.now();
+    return {
+      id: job.id,
+      state: job.state,
+      createdAt: new Date(job.createdAt).toISOString(),
+      elapsedMs: end - job.createdAt,
+      budgetMs: job.budgetMs,
+      cancelRequested: job.cancelRequested,
+      stopReason: job.stopReason,
+      progress: job.progress,
+      result,
+      error: job.error,
+    };
+  }
+
+  async #buildView(job: JobRecord, ctx: JobContext): Promise<OptimizationViewDto> {
+    const result = job.result;
+    if (!result) throw new Error("Internal error: no result to view.");
+    const club = await this.#clubView(ctx.snapshotId, ctx.profile);
+    const ids = new Set<number>();
+    for (const l of result.lineups) {
+      for (const s of l.slots) {
+        ids.add(s.itemId);
+        if (s.alternative) ids.add(s.alternative.itemId);
+      }
+    }
+    const cards: Record<string, ClubCardDto> = {};
+    for (const id of ids) {
+      const c = club.byId.get(id);
+      if (c) cards[String(id)] = c;
+    }
+    return {
+      ...result,
+      jobId: job.id,
+      snapshotId: ctx.snapshotId,
+      settings: ctx.settings,
+      profile: profileDto(ctx.profile),
+      ruleset: RULESET,
+      cards,
+    };
+  }
+
+  async #onJobFinished(job: JobRecord): Promise<void> {
+    const ctx = this.#jobCtx.get(job.id);
+    if (!ctx) return;
+    if (job.result) {
+      const write = this.#persistResult(job, ctx).catch(() => {
+        // Persistence is best effort; the in-memory job still holds the result.
+      });
+      this.#persisting.set(job.id, write);
+      await write;
+      this.#persisting.delete(job.id);
+    }
+    const r = job.result;
+    const best = r?.lineups[0];
+    const entry: RecentOptimizationDto = {
+      jobId: job.id,
+      at: new Date(job.finishedAt ?? Date.now()).toISOString(),
+      formationId: best?.formation.id ?? null,
+      profileId: ctx.profile.id,
+      objective: ctx.settings.objective,
+      status: r?.status ?? "no-solution-before-limit",
+      solver: r?.solver ?? null,
+      chemistry: best?.chemistry ?? null,
+      meanPositionalScore: best?.meanPositionalScore ?? null,
+      objectiveValue: best?.objective ?? null,
+    };
+    try {
+      await this.state.addRecent(entry);
+    } catch {
+      // History is a convenience; a write failure must not affect the job.
+    }
+  }
+
+  recent(): Promise<RecentOptimizationDto[]> {
+    return this.state.recent();
+  }
+
+  // --- lineup inspection -----------------------------------------------------------
+
+  async #lineupContext(
+    req: z.infer<typeof LineupRequestSchema>,
+    classifications?: Declarations,
+  ): Promise<{
+    ctx: LineupContext;
+    club: ClubView;
+  }> {
+    const profile = this.#profile(req.profileId);
+    const formation = getFormation(req.formationId);
+    if (!formation) throw new HttpError(400, `Unknown formation "${req.formationId}".`);
+    const club = await this.#clubView(req.snapshotId, profile);
+    const prefs = await this.state.preferences();
+    return {
+      club,
+      ctx: {
+        players: club.snapshot.players,
+        declared: this.#declared(classifications ? { classifications } : prefs),
+        formation,
+        manager: req.manager,
+        profile,
+        objective: req.objective,
+        chemistryWeight: req.chemistryWeight,
+        nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
+      },
+    };
+  }
+
+  async evaluate(body: unknown): Promise<LineupMetricsDto> {
+    const req = parse(LineupRequestSchema, body);
+    const { ctx } = await this.#lineupContext(req);
+    try {
+      return evaluate(ctx, req.slots);
+    } catch (err) {
+      if (err instanceof LineupRequestError) throw new HttpError(400, err.message);
+      throw err;
+    }
+  }
+
+  async inspect(body: unknown): Promise<InspectDto> {
+    const req = parse(InspectRequestSchema, body);
+    const { ctx, club } = await this.#lineupContext(req, req.classifications);
+    const prefs = await this.state.preferences();
+    const rules = this.#rules(prefs, req, req.formationId);
+    return this.#inspectDto(ctx, club, req.slots, req.slotId, rules);
+  }
+
+  #inspectDto(
+    ctx: LineupContext,
+    club: ClubView,
+    slots: readonly LineupSlotRef[],
+    slotId: string,
+    rules: ReplacementRules,
+  ): InspectDto {
+    let r: SlotInspection;
+    try {
+      r = inspect(ctx, slots, slotId, rules);
+    } catch (err) {
+      if (err instanceof LineupRequestError) throw new HttpError(400, err.message);
+      throw err;
+    }
+    const card = club.byId.get(r.itemId);
+    if (!card) throw new HttpError(404, "Card not found.");
+    return {
+      card,
+      slotId,
+      position: r.position,
+      score: r.score,
+      chemistry: r.chemistry,
+      lineup: r.lineup,
+      eligibleCount: r.eligibleCount,
+      alternatives: r.alternatives.flatMap((a) => {
+        const c = club.byId.get(a.itemId);
+        return c
+          ? [
+              {
+                card: c,
+                score: a.score,
+                deltaMean: a.deltaMean,
+                deltaChemistry: a.deltaChemistry,
+                deltaObjective: a.deltaObjective,
+                blocked: a.blocked,
+              },
+            ]
+          : [];
+      }),
+    };
+  }
+
+  /**
+   * Replacement rules: the hard constraints the lineup was generated under
+   * (when known) combined with the current preferences, so an edit can never
+   * break either.
+   */
+  #rules(
+    prefs: PreferencesDto,
+    settings: {
+      readonly includeActiveLoans: boolean;
+      readonly strictChemistry: boolean;
+      readonly minChemistry?: number | undefined;
+      readonly lockedItems?: readonly number[];
+      readonly excludedItems?: readonly number[];
+      readonly positionLocks?: readonly { readonly slotId: string; readonly itemId: number }[];
+    },
+    formationId: string,
+  ): ReplacementRules {
+    const slotLocks = new Map<string, number>(
+      (settings.positionLocks ?? []).map((l) => [l.slotId, l.itemId]),
+    );
+    for (const l of prefs.positionLocks)
+      if (l.formationId === formationId) slotLocks.set(l.slotId, l.itemId);
+    return {
+      loanPolicy: settings.includeActiveLoans ? "active" : "exclude",
+      strictChemistry: settings.strictChemistry,
+      minChemistry: settings.minChemistry ?? 0,
+      excluded: new Set([...prefs.excluded, ...(settings.excludedItems ?? [])]),
+      lockedInXi: new Set([...prefs.locked, ...(settings.lockedItems ?? [])]),
+      slotLocks,
+    };
+  }
+
+  // --- persisted results and manual edits ------------------------------------------
+
+  async #persistResult(job: JobRecord, ctx: JobContext): Promise<void> {
+    ctx.view ??= this.#buildView(job, ctx);
+    const view = await ctx.view;
+    const stored: StoredResult = {
+      id: job.id,
+      savedAt: new Date(job.finishedAt ?? Date.now()).toISOString(),
+      snapshotId: ctx.snapshotId,
+      settings: ctx.settings,
+      profile: profileDto(ctx.profile),
+      ruleset: RULESET,
+      result: view,
+      steps: {},
+      classifications: ctx.classifications,
+    };
+    await this.state.saveResult(stored);
+  }
+
+  async #stored(id: string): Promise<StoredResult> {
+    if (!isValidResultId(id)) throw new HttpError(400, "Invalid result ID.");
+    await this.#persisting.get(id);
+    const r = await this.state.getResult(id);
+    if (!r) throw new HttpError(404, "Result not found.");
+    return r;
+  }
+
+  async #recordContext(
+    r: StoredResult,
+    original: DisplayLineupDto,
+  ): Promise<{ ctx: LineupContext; club: ClubView; rules: ReplacementRules }> {
+    const profile = this.#profile(r.profile.id);
+    const formation = getFormation(original.formation.id);
+    if (!formation) throw new HttpError(400, `Unknown formation "${original.formation.id}".`);
+    const club = await this.#clubView(r.snapshotId, profile);
+    const prefs = await this.state.preferences();
+    return {
+      club,
+      rules: this.#rules(prefs, r.settings, formation.id),
+      ctx: {
+        players: club.snapshot.players,
+        // The run's own declarations, so edits share the solver's chemistry basis.
+        declared: this.#declared({ classifications: r.classifications ?? prefs.classifications }),
+        formation,
+        manager: original.manager,
+        profile,
+        objective: r.settings.objective,
+        chemistryWeight: r.settings.chemistryWeight,
+        nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
+        loanPolicy: r.settings.includeActiveLoans ? "active" : "exclude",
+      },
+    };
+  }
+
+  #lineupAt(r: StoredResult, rank: number): RecommendedLineup {
+    const l = r.result.lineups[rank - 1];
+    if (!l) throw new HttpError(404, "No lineup with that rank.");
+    return l;
+  }
+
+  async #recordDto(r: StoredResult): Promise<ResultRecordDto> {
+    const cards: Record<string, ClubCardDto> = { ...r.result.cards };
+    const lineups: ResultLineupDto[] = [];
+    for (const l of r.result.lineups) {
+      const original = displayFromSolver(l);
+      const steps = r.steps[String(l.rank)] ?? [];
+      let edited: DisplayLineupDto | null = null;
+      if (steps.length > 0) {
+        const { ctx, club } = await this.#recordContext(r, original);
+        edited = displayEdited(ctx, original, replaySteps(slotsOf(original), steps));
+        for (const s of edited?.slots ?? []) {
+          const c = club.byId.get(s.itemId);
+          if (c) cards[String(s.itemId)] = c;
+        }
+      }
+      lineups.push({ rank: l.rank, original, edited, steps });
+    }
+    const { snapshots } = await this.store.list();
+    const own = snapshots.find((x) => x.id === r.snapshotId);
+    const newer = snapshots.filter((x) => x.outcome === "succeeded" && x.id > r.snapshotId).at(-1);
+    return {
+      id: r.id,
+      chemistryScope: chemistryScope(r),
+      classifications: r.classifications ?? null,
+      savedAt: r.savedAt,
+      snapshotId: r.snapshotId,
+      settings: r.settings,
+      profile: r.profile,
+      ruleset: r.ruleset,
+      result: r.result,
+      lineups,
+      cards,
+      snapshot: {
+        createdAt: own?.createdAt ?? null,
+        complete: own ? isCompleteSnapshot(own) : false,
+        newerSnapshotAt: newer?.createdAt ?? null,
+      },
+    };
+  }
+
+  async results(): Promise<ResultSummaryDto[]> {
+    return (await this.state.listResults()).map((r) => {
+      const best = r.result.lineups[0];
+      return {
+        id: r.id,
+        savedAt: r.savedAt,
+        snapshotId: r.snapshotId,
+        profileName: r.profile.name,
+        objective: r.settings.objective,
+        minChemistry: r.settings.minChemistry,
+        purpose: r.settings.purpose ?? "main",
+        status: r.result.status,
+        formationId: best?.formation.id ?? null,
+        chemistry: best?.chemistry ?? null,
+        objectiveValue: best?.objective ?? null,
+        edited: Object.values(r.steps).some((st) => st.length > 0),
+        chemistryScope: chemistryScope(r),
+        scopeText: scopeText(r.settings),
+      };
+    });
+  }
+
+  /** The most recent completed result, or null when there is none (not an error). */
+  async latestResult(): Promise<ResultRecordDto | null> {
+    await Promise.all(this.#persisting.values());
+    const latest = (await this.state.listResults()).find(
+      (r) => (r.settings.purpose ?? "main") === "main",
+    );
+    return latest ? this.#recordDto(latest) : null;
+  }
+
+  async result(id: string): Promise<ResultRecordDto> {
+    return this.#recordDto(await this.#stored(id));
+  }
+
+  #serialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#resultQueue.then(fn, fn);
+    this.#resultQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  async editResult(id: string, body: unknown): Promise<ResultRecordDto> {
+    const req = parse(EditRequestSchema, body);
+    return this.#serialized(async () => {
+      const r = await this.#stored(id);
+      const original = displayFromSolver(this.#lineupAt(r, req.rank));
+      const steps = r.steps[String(req.rank)] ?? [];
+      const current = replaySteps(slotsOf(original), steps);
+      const { ctx, rules } = await this.#recordContext(r, original);
+      try {
+        applyReplacement(ctx, current, req.slotId, req.itemId, rules);
+      } catch (err) {
+        if (err instanceof LineupRequestError) throw new HttpError(400, err.message);
+        throw err;
+      }
+      const from = current.find((s) => s.slotId === req.slotId)?.itemId ?? 0;
+      const step = {
+        slotId: req.slotId,
+        fromItemId: from,
+        toItemId: req.itemId,
+        at: this.#now().toISOString(),
+      };
+      const updated: StoredResult = {
+        ...r,
+        steps: { ...r.steps, [String(req.rank)]: [...steps, step] },
+      };
+      await this.state.saveResult(updated);
+      return this.#recordDto(updated);
+    });
+  }
+
+  async undoResult(id: string, body: unknown): Promise<ResultRecordDto> {
+    const req = parse(RankRequestSchema, body);
+    return this.#serialized(async () => {
+      const r = await this.#stored(id);
+      this.#lineupAt(r, req.rank);
+      const steps = r.steps[String(req.rank)] ?? [];
+      if (steps.length === 0) throw new HttpError(409, "There is nothing to undo.");
+      const updated: StoredResult = {
+        ...r,
+        steps: { ...r.steps, [String(req.rank)]: steps.slice(0, -1) },
+      };
+      await this.state.saveResult(updated);
+      return this.#recordDto(updated);
+    });
+  }
+
+  async restoreResult(id: string, body: unknown): Promise<ResultRecordDto> {
+    const req = parse(RankRequestSchema, body);
+    return this.#serialized(async () => {
+      const r = await this.#stored(id);
+      this.#lineupAt(r, req.rank);
+      const updated: StoredResult = { ...r, steps: { ...r.steps, [String(req.rank)]: [] } };
+      await this.state.saveResult(updated);
+      return this.#recordDto(updated);
+    });
+  }
+
+  async inspectResult(id: string, body: unknown): Promise<InspectDto> {
+    const req = parse(ResultInspectRequestSchema, body);
+    const r = await this.#stored(id);
+    const original = displayFromSolver(this.#lineupAt(r, req.rank));
+    const current = replaySteps(slotsOf(original), r.steps[String(req.rank)] ?? []);
+    const { ctx, club, rules } = await this.#recordContext(r, original);
+    return this.#inspectDto(ctx, club, current, req.slotId, rules);
+  }
+
+  // --- saved squads ----------------------------------------------------------------
+
+  async saveSquad(body: unknown): Promise<SavedSquadDto> {
+    const req = parse(SaveSquadRequestSchema, body);
+    const record = await this.result(req.resultId);
+    const entry = record.lineups[req.rank - 1];
+    if (!entry) throw new HttpError(404, "No lineup with that rank.");
+    const lineup = entry.edited ?? entry.original;
+    const cards: Record<string, ClubCardDto> = {};
+    for (const s of [...lineup.slots, ...(entry.edited ? entry.original.slots : [])]) {
+      const c = record.cards[String(s.itemId)];
+      if (c) cards[String(s.itemId)] = c;
+    }
+    const squad: StoredSquad = {
+      id: this.state.newSquadId(),
+      name: req.name,
+      savedAt: this.#now().toISOString(),
+      snapshotId: record.snapshotId,
+      formationId: lineup.formation.id,
+      profile: record.profile,
+      ruleset: record.ruleset,
+      chemistry: lineup.chemistry,
+      meanPositionalScore: lineup.meanPositionalScore,
+      objective: lineup.objective,
+      optimality: lineup.optimality,
+      origin: lineup.origin,
+      settings: record.settings,
+      lineup,
+      originalLineup: entry.edited ? entry.original : null,
+      edits: entry.edited ? entry.steps : [],
+      resultId: record.id,
+      classifications: record.classifications,
+      cards,
+    };
+    await this.state.saveSquad(squad);
+    return this.#withPresence(squad);
+  }
+
+  /** Squads saved before Phase 6B stored the solver's lineup directly. */
+  #normalizeSquad(s: StoredSquad): StoredSquad {
+    if ("origin" in s && (s as Partial<StoredSquad>).origin !== undefined) return s;
+    const lineup = displayFromSolver(s.lineup as unknown as RecommendedLineup);
+    return {
+      ...s,
+      origin: "solver",
+      lineup,
+      originalLineup: null,
+      edits: [],
+      resultId: null,
+      classifications: null,
+    };
+  }
+
+  async squads(): Promise<SavedSquadSummaryDto[]> {
+    return (await this.state.listSquads())
+      .map((x) => this.#normalizeSquad(x))
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        savedAt: s.savedAt,
+        snapshotId: s.snapshotId,
+        formationId: s.formationId,
+        profile: s.profile,
+        ruleset: s.ruleset,
+        chemistry: s.chemistry,
+        meanPositionalScore: s.meanPositionalScore,
+        objective: s.objective,
+        optimality: s.optimality,
+        origin: s.origin,
+      }));
+  }
+
+  async squad(id: string): Promise<SavedSquadDto> {
+    const s = await this.state.getSquad(id);
+    if (!s) throw new HttpError(404, "Saved squad not found.");
+    return this.#withPresence(this.#normalizeSquad(s));
+  }
+
+  async deleteSquad(id: string): Promise<void> {
+    if (!(await this.state.deleteSquad(id))) throw new HttpError(404, "Saved squad not found.");
+  }
+
+  async #withPresence(s: StoredSquad): Promise<SavedSquadDto> {
+    const { snapshots } = await this.store.list();
+    const latestComplete = snapshots.filter(isCompleteSnapshot).at(-1) ?? null;
+    const latest = snapshots.filter((x) => x.outcome === "succeeded").at(-1) ?? null;
+    const ids = s.lineup.slots.map((x) => x.itemId);
+    let removed: number[] = [];
+    let notSeen: number[] = [];
+    const messages: string[] = [];
+    if (latestComplete && latestComplete.id >= s.snapshotId) {
+      const snap = await this.store.load(latestComplete.id);
+      const have = new Set(snap.players.map((p) => p.itemId));
+      removed = ids.filter((id) => !have.has(id));
+      messages.push(
+        removed.length === 0
+          ? "All 11 cards are in the latest complete snapshot."
+          : `${String(removed.length)} card(s) are missing from the latest complete snapshot and were probably removed from the club.`,
+      );
+    } else {
+      messages.push(
+        "No complete snapshot newer than this squad exists, so removed cards cannot be confirmed.",
+      );
+    }
+    if (
+      latest &&
+      !isCompleteSnapshot(latest) &&
+      (!latestComplete || latest.id > latestComplete.id)
+    ) {
+      const snap = await this.store.load(latest.id);
+      const have = new Set(snap.players.map((p) => p.itemId));
+      notSeen = ids.filter((id) => !have.has(id));
+      if (notSeen.length > 0)
+        messages.push(
+          `${String(notSeen.length)} card(s) were not in the latest import, which is partial; that does not mean they were removed.`,
+        );
+    }
+    return {
+      ...s,
+      presence: {
+        latestCompleteId: latestComplete?.id ?? null,
+        removed,
+        notSeenInLatestPartial: notSeen,
+        message: messages.join(" "),
+      },
+    };
+  }
+
+  async exportSquad(id: string): Promise<string> {
+    const s = await this.squad(id);
+    const l = s.lineup;
+    const lines = [
+      `Squad: ${s.name}`,
+      `Saved ${s.savedAt} from snapshot ${s.snapshotId}`,
+      `Formation ${l.formation.id} (layout ${l.formation.verification}) · Profile ${s.profile.name} v${s.profile.version} · Ruleset ${s.ruleset.id} v${s.ruleset.version}`,
+      `Chemistry ${String(l.chemistry)}/33${l.chemistryProvisional ? " (provisional)" : ""} · Mean positional score ${l.meanPositionalScore.toFixed(2)} · Objective ${l.objective.toFixed(3)} (${l.optimality === "optimal" ? "optimal under the model" : l.optimality === "edited" ? "edited by hand, not re-optimized" : "feasible, not proven optimal"})`,
+      `Objective: ${l.objectiveDescription}`,
+      `Manager: ${l.manager ? `nation ${String(l.manager.nationId)}, league ${String(l.manager.leagueId)}` : "none"}`,
+      "",
+      "Slot  Pos  Card      Name                       OVR  Score  Chem  Loan",
+    ];
+    for (const slot of l.slots) {
+      const c = s.cards[String(slot.itemId)];
+      lines.push(
+        `${slot.slotId.padEnd(5)} ${slot.position.padEnd(4)} ${(c?.ref ?? String(slot.itemId)).padEnd(9)} ${(c?.name ?? "(name not verified)").padEnd(26)} ${String(slot.rating).padStart(3)}  ${slot.positionalScore.toFixed(1).padStart(5)}  ${String(slot.chemistry).padStart(4)}  ${slot.loan ? "loan" : ""}`,
+      );
+    }
+    lines.push(
+      "",
+      s.presence.message,
+      "",
+      "Scores are this application's heuristic positional scores; chemistry follows FC 27 rules as implemented. Not proven best in-game.",
+    );
+    return lines.join("\n") + "\n";
+  }
+
+  async shutdown(): Promise<void> {
+    await this.jobs.shutdown();
+  }
+}

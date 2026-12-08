@@ -70,15 +70,85 @@ describe("no network access or credential handling in application code", () => {
     ["cookie access", /document\.cookie|set-cookie/i],
   ];
 
-  it("src/ uses none of the forbidden APIs", async () => {
+  /** The local web server is the one place allowed to use node:http (inbound only). */
+  const ALLOWED: Readonly<Record<string, readonly string[]>> = {
+    [join("src", "server", "http.ts")]: ["node:http/https/net/tls/dgram"],
+  };
+
+  it("src/ uses none of the forbidden APIs (the local server may listen with node:http)", async () => {
     const hits: string[] = [];
     for (const file of await sourceFiles(join(ROOT, "src"))) {
       const text = await readFile(file, "utf8");
+      const allowed = ALLOWED[relative(ROOT, file)] ?? [];
       for (const [name, pattern] of FORBIDDEN) {
-        if (pattern.test(text)) hits.push(`${relative(ROOT, file)}: ${name}`);
+        if (pattern.test(text) && !allowed.includes(name))
+          hits.push(`${relative(ROOT, file)}: ${name}`);
       }
     }
     expect(hits).toEqual([]);
+  });
+
+  it("the HTTP server never makes outbound requests", async () => {
+    const text = await readFile(join(ROOT, "src", "server", "http.ts"), "utf8");
+    const imports = /import \{([^}]*)\} from "node:http"/.exec(text)?.[1] ?? "";
+    const names = imports
+      .split(",")
+      .map((n) => n.replace(/\btype\b/, "").trim())
+      .filter(Boolean);
+    expect(names.sort()).toEqual(
+      ["IncomingMessage", "Server", "ServerResponse", "createServer"].sort(),
+    );
+    expect(text).not.toMatch(/https?:\/\/(?!localhost|\$\{)/);
+  });
+});
+
+describe("local web app", () => {
+  it("binds to loopback by default and refuses other hosts", async () => {
+    const main = await readFile(join(ROOT, "src", "server", "main.ts"), "utf8");
+    expect(main).toMatch(/FC27_HOST"\] \?\? "127\.0\.0\.1"/);
+    expect(main.indexOf("assertLoopback(host)")).toBeGreaterThan(-1);
+    expect(main.indexOf("assertLoopback(host)")).toBeLessThan(main.indexOf("server.listen("));
+  });
+
+  it("frontend code talks only to its own origin, with no analytics or storage of club data", async () => {
+    const files = [
+      ...(await sourceFiles(join(ROOT, "web", "src"))),
+      ...(await readdir(join(ROOT, "web", "src"), { recursive: true, withFileTypes: true }))
+        .filter((e) => e.isFile() && e.name.endsWith(".tsx"))
+        .map((e) => join(e.parentPath, e.name)),
+    ];
+    const hits: string[] = [];
+    for (const file of files) {
+      const text = await readFile(file, "utf8");
+      const rel = relative(ROOT, file);
+      if (/https?:\/\//.test(text)) hits.push(`${rel}: absolute URL`);
+      if (/\bfetch\s*\(/.test(text) && !rel.endsWith(join("web", "src", "api.ts")))
+        hits.push(`${rel}: fetch outside the API client`);
+      if (/XMLHttpRequest|WebSocket|sendBeacon|EventSource/.test(text))
+        hits.push(`${rel}: other network API`);
+      if (/localStorage|sessionStorage|indexedDB|document\.cookie/.test(text))
+        hits.push(`${rel}: browser storage`);
+      if (
+        /gtag\(|googletagmanager|sentry|mixpanel|posthog|plausible|analytics\.(track|page)/i.test(
+          text,
+        )
+      )
+        hits.push(`${rel}: analytics`);
+    }
+    expect(hits).toEqual([]);
+    const html = await readFile(join(ROOT, "web", "index.html"), "utf8");
+    expect(html).not.toMatch(/(src|href)=["']https?:/);
+  });
+
+  it("ships no data files as static assets", async () => {
+    const entries = await readdir(join(ROOT, "web", "public"), { recursive: true });
+    expect(entries.filter((e) => !/\.(svg|ico|png)$/.test(e))).toEqual([]);
+  });
+
+  it("ignores build output and browser test artefacts in Git", async () => {
+    const lines = (await readFile(join(ROOT, ".gitignore"), "utf8")).split(/\r?\n/);
+    for (const d of ["dist-web/", "test-results/", "playwright-report/"])
+      expect(lines).toContain(d);
   });
 });
 

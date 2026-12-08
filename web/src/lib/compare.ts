@@ -1,0 +1,133 @@
+/**
+ * Comparing two lineups (pure; unit tested). Positional scores and objectives
+ * are compared only when both lineups were scored by the same model and
+ * objective; chemistry, ratings and players are always comparable.
+ */
+import type { DisplayLineupDto, ObjectiveMode } from "../types.js";
+
+export interface CompareSide {
+  readonly label: string;
+  readonly lineup: DisplayLineupDto;
+  readonly profileId: string;
+  readonly profileVersion: string;
+  readonly profileName: string;
+  readonly objective: ObjectiveMode;
+  readonly chemistryWeight: number;
+}
+
+export interface SlotDiff {
+  readonly slotId: string;
+  readonly position: string;
+  readonly a: {
+    readonly itemId: number;
+    readonly score: number;
+    readonly chemistry: number;
+  } | null;
+  readonly b: {
+    readonly itemId: number;
+    readonly score: number;
+    readonly chemistry: number;
+  } | null;
+  readonly same: boolean;
+}
+
+export interface LineupComparison {
+  readonly sameFormation: boolean;
+  /** Scores come from the same profile and version, so they are comparable. */
+  readonly scoresComparable: boolean;
+  /** Objectives are on the same scale (same model, objective mode and weight). */
+  readonly objectivesComparable: boolean;
+  readonly shared: readonly number[];
+  /** In B, not in A. */
+  readonly entering: readonly number[];
+  /** In A, not in B. */
+  readonly leaving: readonly number[];
+  readonly slots: readonly SlotDiff[];
+  readonly chemistryDelta: number;
+  readonly avgRatingDelta: number;
+  readonly scoreDelta: number | null;
+  readonly objectiveDelta: number | null;
+  /** Plain-language explanation of the quality/chemistry trade-off. */
+  readonly tradeoff: string;
+}
+
+const avg = (xs: readonly number[]) =>
+  xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length;
+const fmt = (n: number, d = 2) => `${n > 0 ? "+" : ""}${n.toFixed(d)}`;
+
+export function compareLineups(A: CompareSide, B: CompareSide): LineupComparison {
+  const a = A.lineup;
+  const b = B.lineup;
+  const aIds = new Set(a.slots.map((s) => s.itemId));
+  const bIds = new Set(b.slots.map((s) => s.itemId));
+  const sameFormation = a.formation.id === b.formation.id;
+  const scoresComparable = A.profileId === B.profileId && A.profileVersion === B.profileVersion;
+  const objectivesComparable =
+    scoresComparable &&
+    A.objective === B.objective &&
+    (A.objective !== "balanced" || A.chemistryWeight === B.chemistryWeight);
+
+  const slotIds = sameFormation
+    ? a.slots.map((s) => s.slotId)
+    : [...new Set([...a.slots.map((s) => s.slotId), ...b.slots.map((s) => s.slotId)])];
+  const pick = (l: DisplayLineupDto, id: string) => {
+    const s = l.slots.find((x) => x.slotId === id);
+    return s ? { itemId: s.itemId, score: s.positionalScore, chemistry: s.chemistry } : null;
+  };
+  const slots = slotIds.map((id) => {
+    const sa = pick(a, id);
+    const sb = pick(b, id);
+    const position =
+      (a.slots.find((x) => x.slotId === id) ?? b.slots.find((x) => x.slotId === id))?.position ??
+      "";
+    return {
+      slotId: id,
+      position,
+      a: sa,
+      b: sb,
+      same: sa !== null && sb !== null && sa.itemId === sb.itemId,
+    };
+  });
+
+  const chemistryDelta = b.chemistry - a.chemistry;
+  const scoreDelta = scoresComparable ? b.meanPositionalScore - a.meanPositionalScore : null;
+  const objectiveDelta = objectivesComparable ? b.objective - a.objective : null;
+  const avgRatingDelta = avg(b.slots.map((s) => s.rating)) - avg(a.slots.map((s) => s.rating));
+
+  let tradeoff: string;
+  if (scoreDelta === null) {
+    tradeoff =
+      `These lineups use different tactical profiles (${A.profileName} vs ${B.profileName}), so their positional scores are on different scales and are not compared. ` +
+      `${B.label} has ${fmt(chemistryDelta, 0)} chemistry and ${fmt(avgRatingDelta, 1)} average OVR relative to ${A.label}.`;
+  } else if (chemistryDelta === 0 && Math.abs(scoreDelta) < 1e-9) {
+    tradeoff = "Both lineups have the same chemistry and the same average positional score.";
+  } else if ((chemistryDelta >= 0 && scoreDelta >= 0) || (chemistryDelta <= 0 && scoreDelta <= 0)) {
+    const better = chemistryDelta + scoreDelta >= 0 ? B.label : A.label;
+    tradeoff = `${better} is at least as good on both chemistry and average positional score, so there is no trade-off between them.`;
+  } else {
+    const chemWinner = chemistryDelta > 0 ? B.label : A.label;
+    const qualWinner = chemistryDelta > 0 ? A.label : B.label;
+    const worth = (5 / 33) * Math.abs(chemistryDelta);
+    tradeoff =
+      `${chemWinner} trades individual quality for squad chemistry: ${Math.abs(chemistryDelta)} more chemistry point${Math.abs(chemistryDelta) === 1 ? "" : "s"}, ` +
+      `but ${Math.abs(scoreDelta).toFixed(2)} lower average positional score than ${qualWinner}. ` +
+      `Under the default balanced objective each chemistry point is worth 5/33 ≈ 0.15 score points, so the chemistry gain is worth ${worth.toFixed(2)}` +
+      ` — ${worth > Math.abs(scoreDelta) ? "more" : worth < Math.abs(scoreDelta) ? "less" : "exactly as much"} than the quality given up. ` +
+      `The weight is a modelling assumption, not a measured in-game effect.`;
+  }
+
+  return {
+    sameFormation,
+    scoresComparable,
+    objectivesComparable,
+    shared: [...aIds].filter((id) => bIds.has(id)),
+    entering: [...bIds].filter((id) => !aIds.has(id)),
+    leaving: [...aIds].filter((id) => !bIds.has(id)),
+    slots,
+    chemistryDelta,
+    avgRatingDelta,
+    scoreDelta,
+    objectiveDelta,
+    tradeoff,
+  };
+}

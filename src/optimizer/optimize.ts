@@ -38,7 +38,7 @@ import type {
 } from "./types.js";
 
 export const DEFAULT_CHEMISTRY_WEIGHT = 5;
-const LEXICOGRAPHIC_WEIGHT = 1000; // one chemistry point outweighs any mean-score difference (≤ 100)
+export const LEXICOGRAPHIC_WEIGHT = 1000; // one chemistry point outweighs any mean-score difference (≤ 100)
 const DEFAULT_TIME_MS = 20_000;
 const DEFAULT_MAX_NODES = 50_000_000;
 const SCORING: ReadonlySet<string> = new Set(SCORING_POSITIONS);
@@ -420,6 +420,13 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
           initial,
           ...(req.signal ? { signal: req.signal } : {}),
           ...(req.shouldStop ? { shouldStop: req.shouldStop } : {}),
+          onProgress: (n, inc) =>
+            req.onProgress?.({
+              formationId: formation.id,
+              nodes: acc.nodes + n,
+              elapsedMs: Date.now() - started,
+              incumbent: inc,
+            }),
         });
         acc.buildMs += out.buildMs;
         acc.nodes += out.nodes;

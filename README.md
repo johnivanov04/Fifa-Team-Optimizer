@@ -1,41 +1,77 @@
 # FC 27 Team Optimizer
 
-Imports an EA FC 27 Ultimate Team club export and, in later phases, will recommend
-optimal lineups. See [PROJECT.md](PROJECT.md) for architecture, roadmap and decisions.
+Imports an EA FC 27 Ultimate Team club export and recommends optimal lineups,
+through a local web app or the CLI. See [PROJECT.md](PROJECT.md) for
+architecture, roadmap and decisions.
 
-## Current status: Phase 5 lineup optimization
+## Current status: Phase 6B, local web app
 
 - A validated club-data parser and CLI report (Phase 0).
 - Provider-based imports with local, immutable club snapshots, comparisons and
   sync status (Phase 1).
-- Metadata enrichment of snapshots from local, provenance-tagged datasets,
-  with coverage, unresolved-code and conflict reports (Phase 2).
-- A chemistry engine with formations, lineup validation and per-player
-  explanations (Phase 3). **Not yet validated in-game.** See
+- Metadata enrichment from local, provenance-tagged datasets (Phase 2).
+- A chemistry engine with formations, lineup validation and explanations
+  (Phase 3), checked in-game for the V1 configurations. See
   [docs/chemistry-rules.md](docs/chemistry-rules.md).
-- Heuristic positional scoring and ranking with explanations, coverage
-  reporting and tactical profiles (Phase 4). The scores are **not** measured
-  gameplay performance. See [docs/meta-scoring.md](docs/meta-scoring.md).
-- Exact lineup optimization (HiGHS MIP with a branch-and-bound fallback) over the snapshot's cards,
-  with chemistry, locks, loans, managers and explanations (Phase 5). See
-  [docs/lineup-optimization.md](docs/lineup-optimization.md).
-- **Live synchronization with EA is not available.** Imports read export files
-  you supply. See [docs/integration-research.md](docs/integration-research.md).
-- **No metadata source is bundled.** No licensed source is available yet, and
-  no numeric-code mapping is built in. See
-  [docs/metadata-research.md](docs/metadata-research.md).
+- Heuristic positional scoring with tactical profiles (Phase 4). The scores
+  are **not** measured gameplay performance. See
+  [docs/meta-scoring.md](docs/meta-scoring.md).
+- Exact lineup optimization (HiGHS MIP with a branch-and-bound fallback)
+  (Phase 5). See [docs/lineup-optimization.md](docs/lineup-optimization.md).
+- **A local web app** (Phases 6 and 6B): overview, club browser, lineup
+  optimizer running in a worker thread, presets, interactive squad editing on
+  the pitch (replace, lock, exclude, undo and restore, with honest labels),
+  lineup comparisons, and saved squads and results that persist across
+  restarts. See [docs/web-app.md](docs/web-app.md).
+- **Live synchronization with EA is not available.** Imports read export
+  files you supply. See [docs/integration-research.md](docs/integration-research.md).
+- **No metadata source is bundled.** See [docs/metadata-research.md](docs/metadata-research.md).
+
+## Install
+
+Requires Node.js 22.12 or newer (developed on Node 24).
 
 ```sh
 npm install
-npm run check        # typecheck + lint + format check + tests + build
+```
+
+## Run the web app
+
+```sh
+npm run build && npm start      # production build at http://127.0.0.1:4127
+npm run dev                      # development: API on 127.0.0.1:4127, open http://127.0.0.1:5173
+```
+
+Both bind to loopback only. In the app:
+
+1. Open **My Club** and choose **Import file** (a club export `.json`).
+   Enter the club's total card count so completeness can be confirmed.
+2. Optionally declare Icon, Hero or Hall of FUT cards (in the player panel,
+   or in **Settings** as JSON), after checking them in-game.
+3. Open **Lineup Optimizer**, pick a preset (or adjust the settings) and
+   choose **Generate XI**. Click any player for the analysis, replacements,
+   or to lock them into the slot. Save the XI under **Saved Squads**.
+
+Environment variables (optional): `FC27_PORT` (4127), `FC27_HOST`
+(loopback only), `FC27_DATA_DIR` (`data`).
+
+## Checks
+
+```sh
+npm run check        # typecheck (server + web), lint, format check, unit/integration tests, build
+npm run test:e2e     # builds, then runs Playwright browser tests in system Chrome (synthetic data)
+```
+
+## CLI
+
+```sh
 npm run club:report -- data/club_sample.json --expected-total 500
-npm run build && node dist/cli/main.js import data/club_sample.json --expected-total 500
+node dist/cli/main.js import data/club_sample.json --expected-total 500
 node dist/cli/main.js status
-node dist/cli/main.js coverage latest --metadata data/metadata/my-dataset.json
-node dist/cli/main.js formations
-node dist/cli/main.js chemistry data/lineups/my-xi.json
-node dist/cli/main.js rank-all --limit 5
 node dist/cli/main.js optimize --explain
 ```
 
-Club exports, metadata datasets and lineup files belong in `data/`, which is git-ignored. Never commit personal club data.
+The full command list is in [PROJECT.md](PROJECT.md#usage).
+
+Club exports, snapshots, metadata, lineups, saved squads and screenshots
+belong in `data/`, which is git-ignored. Never commit personal club data.

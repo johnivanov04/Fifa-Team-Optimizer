@@ -23,7 +23,7 @@ screenshot recognition are not priorities.
 | 3     | Chemistry calculation engine            | Complete; V1 validated in-game (3 configurations)                                 |
 | 4     | Meta and positional scoring engine      | Complete (heuristic; not outcome-validated)                                       |
 | 5     | Lineup optimization algorithm           | Complete (B&B + HiGHS MIP; proven optimal on 554/1,000 synthetic clubs in ≤ 10 s) |
-| 6     | Frontend and user experience            |                                                                                   |
+| 6     | Frontend and user experience            | Complete (6: local web app; 6B: interactive editing, persistence, presets)        |
 | 7     | Budget-based transfer recommendations   |                                                                                   |
 | 8     | Testing, deployment and release         |                                                                                   |
 
@@ -41,7 +41,12 @@ screenshot recognition are not priorities.
   data. It is never collected automatically.
 - Minimal dependencies. Runtime: `zod` and `highs` (MIT, WebAssembly MIP
   solver, exact pin 1.15.4; justification and checks in
-  `docs/lineup-optimization.md`).
+  `docs/lineup-optimization.md`), and `react`/`react-dom` for the web UI.
+  Development: `vite`, `@vitejs/plugin-react`, `@playwright/test` (all
+  exact pins).
+- The web app binds to loopback only, accepts requests only from its own
+  origin, never accepts filesystem paths from requests, and sends nothing to
+  third parties (see `docs/web-app.md`).
 
 ## Architecture
 
@@ -93,7 +98,21 @@ src/
   cli/scoringReport.ts   `profiles`/`score`/`rank`/`rank-all`/`compare-players`/`score-coverage`
   cli/optimizeReport.ts  `optimize` rendering
   cli/main.ts            Process entry point (only file touching fs/stdout)
+  server/api.ts          Typed HTTP contract shared with the frontend (types only)
+  server/validation.ts   Strict zod schemas for every request body
+  server/http.ts         node:http server: routing, Host/Origin/CSRF checks, limits, static files
+  server/app.ts          Application service: snapshots, imports, club view, jobs, squads
+  server/club.ts         Card DTOs (verified values only) and club overview
+  server/lineupService.ts XI evaluation and slot inspection with recalculated alternatives
+  server/state.ts        Preferences, saved squads, history (data/app/, atomic, 0600)
+  server/jobs.ts         JobManager: one worker, cancel flag, watchdog, terminate + recreate
+  server/worker.ts       Worker thread: loads HiGHS once, runs optimizeLineups
+  server/workerProtocol.ts Typed worker messages
+  server/main.ts         Web server entry point (loopback only)
   index.ts               Public library API
+web/                     React frontend (Vite): pages, components, pure lib/ (tested)
+e2e/                     Playwright browser tests (system Chrome, synthetic data)
+scripts/dev.mjs          One-command development (tsc --watch, API, Vite)
 docs/                    Research notes and specs (integration-, metadata-research, chemistry-rules,
                          meta-scoring, lineup-optimization)
 test/                    Vitest suites + synthetic fixture builders
@@ -268,6 +287,79 @@ never added or removed. Market prices and match statistics are excluded from
 - `src/` must not use network APIs, child processes or cookies. A test
   enforces this.
 - Tests assert that `data/` is ignored and has no tracked files.
+
+### Phase 6 decisions
+
+**Stack.**
+
+- React 19 with Vite, plain CSS and hash routing.
+- A native `node:http` server, no framework.
+- `worker_threads` for optimization.
+- Polling for job status.
+
+These are the fewest moving parts that still keep the UI responsive while
+the synchronous solver runs. Details: `docs/web-app.md`.
+
+**One worker, one job.** HiGHS is loaded once per worker. A second request
+gets `409`. Cancellation uses a `SharedArrayBuffer` flag (6–14 ms measured
+during HiGHS solves). A watchdog terminates a stuck worker at budget + 5 s
+and creates a new one. A terminated job never reports a lineup.
+
+**Honest UI labels.** The UI distinguishes:
+
+- optimal under the model;
+- feasible (with gap and "Search longer");
+- provisional chemistry;
+- heuristic suitability;
+- incomplete inventory;
+- unverified formation.
+
+Progress shows elapsed time and solver nodes, never an invented percentage.
+Profile comparisons never compare positional scores across profiles.
+
+**Display data.** Cards show only verified values. Without metadata a card
+shows a local reference and raw league, nation and club IDs. Classifications
+are declared by the user, never inferred.
+
+**Local state.** Preferences, saved squads and history are JSON in
+`data/app/` (atomic writes, 0600). A saved squad records its snapshot, profile
+and ruleset versions and its settings. On reopening, missing cards are
+reported as removed only against a newer complete snapshot.
+
+### Phase 6B decisions
+
+**Manual edits are server-side and replayable.**
+
+- A persisted result keeps the original solver output unchanged, plus a list
+  of edit steps per lineup.
+- Edited lineups are recalculated from scratch on every read, with the same
+  engines as the optimizer.
+- Every replacement goes through one rule set: eligibility, duplicate item or
+  player, exclusions, loan policy, strict mode, slot locks.
+
+**No optimality after edits.** An edited lineup has optimality `edited` and
+the UI says it is not re-optimized. A new claim needs a new run ("Re-optimize
+keeping my changes" locks the changed slots and optimizes the rest). Edits
+that lead back to the solver's exact XI restore its original claim, because it
+is the same lineup.
+
+**Slot locks are preferences.** `positionLocks` (formation, slot, card) are
+saved and used by later optimizations of that formation.
+
+**Results persist; comparison runs don't displace them.** Completed results
+live in `data/app/results/` (newest 30 kept). Each optimize request carries
+`purpose: "main" | "comparison"`, and only main results become "most recent".
+
+**Presets set settings only.** Full chemistry is a hard `minChemistry: 33`
+and is never relaxed. Infeasibility is reported as such.
+
+**Watchdog.** The search budget is the optimizer's own stopping rule. The
+emergency deadlines (overrun grace 2 s, terminate after 3 s) apply only to a
+worker that does not honour it, and the job records why it was stopped.
+
+**First run.** The client asks for the club only after `/api/status` reports
+`hasClub`, and the latest-result endpoint returns `null` instead of a 404, so
+a fresh install logs no errors.
 
 ### Phase 5 decisions
 
@@ -459,6 +551,9 @@ stored. Format: `docs/metadata-research.md`.
 
 ```sh
 npm install
+npm run build && npm start         # web app at http://127.0.0.1:4127 (loopback only)
+npm run dev                        # dev: API + Vite at http://127.0.0.1:5173
+npm run test:e2e                   # Playwright browser tests (system Chrome)
 npm run check                      # typecheck, lint, format check, tests, build
 npm run club:report -- data/club_sample.json --expected-total <n>
 node dist/cli/main.js report page1.json page2.json --json
@@ -520,8 +615,8 @@ Lineup file (all fields except `formation` and `starters` are optional):
 Live synchronization with EA is **not** implemented. No permitted integration
 is available to this application (see `docs/integration-research.md`).
 No metadata source is bundled or downloaded, and no code mapping is built in
-(see `docs/metadata-research.md`). Chemistry results have not been validated
-in-game (see `docs/chemistry-rules.md`).
+(see `docs/metadata-research.md`). Chemistry results are validated in-game only
+for the V1 configurations (see `docs/chemistry-rules.md`).
 
 ## Open questions
 
@@ -578,3 +673,7 @@ in-game (see `docs/chemistry-rules.md`).
 12. **Solver scale (resolved in 5B).** HiGHS proves optimality on all
     measured 554- and 1,000-card clubs within 10 s. Still open: real full-club
     data (only 91 of 554 cards are available) and per-solve memory profiling.
+13. **Web app scope.** Running jobs are kept in memory; completed results,
+    edits, squads and preferences persist (6B). A multi-job queue is
+    unnecessary for one user. Swapping two XI players between slots is not
+    offered yet.

@@ -22,5 +22,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "test", "vitest.config.ts", "eslint.config.js"]
+  "include": ["src", "test", "e2e", "vitest.config.ts", "playwright.config.ts", "eslint.config.js"]
 }
