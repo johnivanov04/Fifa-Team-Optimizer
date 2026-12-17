@@ -156,14 +156,17 @@ function coverageHeadline(r: EnrichmentReport): string[] {
 
 const FIELD_LABELS: Record<FieldName, string> = {
   name: "Name",
+  commonName: "Short name",
   heightCm: "Height",
   bodyType: "Body type",
   versionName: "Card version name",
   classification: "Icon/Hero class",
   detailedAttributes: "Detailed attributes",
+  playStyleNames: "Named PlayStyles",
   skillMoves: "Skill moves",
   weakFoot: "Weak foot",
   preferredFoot: "Preferred foot",
+  accelerateType: "AcceleRATE",
 };
 
 function fieldRow(label: string, c: FieldCoverage, total: number): string {

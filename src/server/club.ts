@@ -6,7 +6,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ChemistryClassification } from "../chemistry/types.js";
 import type { OwnedPlayer } from "../domain/player.js";
-import { enrichPlayer, type EnrichedPlayer } from "../enrichment/enrich.js";
+import { enrichPlayer, type EnrichedPlayer, type Resolved } from "../enrichment/enrich.js";
 import { MetadataCatalog } from "../metadata/catalog.js";
 import type { CodeResolution } from "../metadata/codes.js";
 import { LocalMetadataProvider } from "../metadata/providers.js";
@@ -15,8 +15,11 @@ import { toScoringCard } from "../scoring/input.js";
 import { SCORING_POSITIONS, type ScoringPosition, type ScoringProfile } from "../scoring/types.js";
 import { isCompleteSnapshot, type ClubSnapshot, type SnapshotMeta } from "../snapshots/snapshot.js";
 import type {
+  AffiliationDto,
+  CardMetadataDto,
   ClubCardDto,
   CodeDto,
+  MetaValueDto,
   OverviewDto,
   PreferencesDto,
   SnapshotSummaryDto,
@@ -109,6 +112,104 @@ function faceOf(p: OwnedPlayer): { label: string; value: number }[] {
 export interface CardContext {
   readonly profile: ScoringProfile;
   readonly prefs: PreferencesDto;
+  /** For source and freshness of reference records; omitted means unknown. */
+  readonly catalog?: MetadataCatalog;
+}
+
+function metaValue<T>(
+  r: Resolved<T>,
+  conflicted: boolean,
+  conflictNote = "the owned card and the reference disagree; the owned value is used",
+): MetaValueDto<T> {
+  if (r.status === "missing") {
+    return {
+      status: /disagree|conflict/i.test(r.reason) ? "conflicting" : "unavailable",
+      value: null,
+      note: r.reason,
+    };
+  }
+  if (conflicted) return { status: "conflicting", value: r.value, note: conflictNote };
+  return r.status === "verified"
+    ? { status: "verified", value: r.value, note: null }
+    : { status: "inferred", value: r.value, note: r.reason };
+}
+
+function affiliation(id: number | null, r: CodeResolution | null): AffiliationDto {
+  if (id === null) return { id: null, name: null, status: "unavailable" };
+  if (r?.status === "resolved" && r.code === id) return { id, name: r.label, status: "verified" };
+  if (r?.status === "unresolved" && r.reason === "conflicting-mappings") {
+    return { id, name: null, status: "conflicting" };
+  }
+  return { id, name: null, status: "unavailable" };
+}
+
+/** "sprintSpeed" → "Sprint Speed", "gkDiving" → "GK Diving". */
+function attributeLabel(key: string): string {
+  const words = key.replace(/([A-Z])/g, " $1").trim();
+  const title = words.charAt(0).toUpperCase() + words.slice(1);
+  return title.startsWith("Gk ") ? `GK ${title.slice(3)}` : title;
+}
+
+function text(v: unknown): string {
+  if (typeof v === "string") return v;
+  return v === undefined ? "" : JSON.stringify(v);
+}
+
+export function metadataDto(
+  p: OwnedPlayer,
+  e: EnrichedPlayer,
+  catalog?: MetadataCatalog,
+): CardMetadataDto {
+  const conflicted = new Set(e.conflicts.map((c) => c.field.split(".")[0] ?? c.field));
+  const f = e.fields;
+  const detailed = metaValue(f.detailedAttributes, conflicted.has("detailedAttributes"));
+  const card = catalog?.card(p.resourceId);
+  const player = catalog?.player(p.assetId);
+  const found = card?.status === "found" ? card : player?.status === "found" ? player : null;
+  return {
+    name: metaValue(f.name, false),
+    shortName: metaValue(f.commonName, false),
+    versionName: metaValue(f.versionName, false),
+    club: affiliation(p.affiliation.clubId, e.codes.club),
+    league: affiliation(p.affiliation.leagueId, e.codes.league),
+    nation: affiliation(p.affiliation.nationId, e.codes.nation),
+    heightCm: metaValue(f.heightCm, false),
+    preferredFoot: metaValue(f.preferredFoot, conflicted.has("preferredFoot")),
+    skillMoves: metaValue(f.skillMoves, conflicted.has("skillMoves")),
+    weakFoot: metaValue(f.weakFoot, conflicted.has("weakFoot")),
+    accelerate: metaValue(f.accelerateType, false),
+    detailedAttributes: {
+      ...detailed,
+      value:
+        detailed.value === null
+          ? null
+          : Object.entries(detailed.value).flatMap(([key, value]) =>
+              typeof value === "number" ? [{ key, label: attributeLabel(key), value }] : [],
+            ),
+    },
+    playStyles: metaValue(f.playStyleNames, conflicted.has("playStyleNames")),
+    roles: {
+      plus: codes(p.roles.plus, e.codes.rolesPlus).map((c) => ({ id: c.code, name: c.label })),
+      plusPlus: codes(p.roles.plusPlus, e.codes.rolesPlusPlus).map((c) => ({
+        id: c.code,
+        name: c.label,
+      })),
+    },
+    source: found
+      ? {
+          sourceId: found.source.sourceId,
+          sourceRef: found.source.sourceRef,
+          datasetVersion: found.source.datasetVersion,
+          retrievedAt: card?.status === "found" ? (card.record.retrievedAt ?? null) : null,
+        }
+      : null,
+    modifiedFromReference: e.modifiedFromReference,
+    conflicts: e.conflicts.map((c) => ({
+      field: c.field,
+      owned: text(c.owned),
+      reference: text(c.reference),
+    })),
+  };
 }
 
 export function toCardDto(p: OwnedPlayer, e: EnrichedPlayer, ctx: CardContext): ClubCardDto {
@@ -135,10 +236,12 @@ export function toCardDto(p: OwnedPlayer, e: EnrichedPlayer, ctx: CardContext): 
   const declared = ctx.prefs.classifications[String(p.itemId)];
   const classification: ChemistryClassification = declared ?? "unknown";
   const name = e.fields.name.status === "verified" ? e.fields.name.value : null;
+  const shortName = e.fields.commonName.status === "verified" ? e.fields.commonName.value : null;
   return {
     itemId: p.itemId,
     ref: cardRef(p.itemId),
     name,
+    shortName,
     rating: p.rating,
     preferred: p.positions.preferred,
     alternates: p.positions.alternates,
@@ -172,6 +275,7 @@ export function toCardDto(p: OwnedPlayer, e: EnrichedPlayer, ctx: CardContext): 
     locked: ctx.prefs.locked.includes(p.itemId),
     excluded: ctx.prefs.excluded.includes(p.itemId),
     keyAttributes,
+    metadata: metadataDto(p, e, ctx.catalog),
     media: { portraitUrl: null, clubBadgeUrl: null, nationFlagUrl: null },
   };
 }
@@ -185,7 +289,7 @@ export function buildCards(
   const cards = snapshot.players.map((p, i) => {
     const e = enriched[i];
     if (!e) throw new Error("Internal error: enrichment length mismatch.");
-    return toCardDto(p, e, ctx);
+    return toCardDto(p, e, { ...ctx, catalog });
   });
   return { cards, enriched };
 }

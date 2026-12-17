@@ -57,9 +57,41 @@ export function Club() {
       }),
     [cards, filters, search, sortKey],
   );
-  const leagues = useMemo(() => idOptions(cards, (c) => c.leagueId), [cards]);
-  const nations = useMemo(() => idOptions(cards, (c) => c.nationId), [cards]);
-  const clubs = useMemo(() => idOptions(cards, (c) => c.clubId), [cards]);
+  const leagues = useMemo(
+    () =>
+      idOptions(
+        cards,
+        (c) => c.leagueId,
+        (c) => c.metadata.league.name,
+      ),
+    [cards],
+  );
+  const nations = useMemo(
+    () =>
+      idOptions(
+        cards,
+        (c) => c.nationId,
+        (c) => c.metadata.nation.name,
+      ),
+    [cards],
+  );
+  const clubs = useMemo(
+    () =>
+      idOptions(
+        cards,
+        (c) => c.clubId,
+        (c) => c.metadata.club.name,
+      ),
+    [cards],
+  );
+  const affiliationNote = useMemo(() => {
+    const opts = [...leagues, ...nations, ...clubs];
+    const unnamed = opts.filter((o) => o.label === null).length;
+    if (unnamed === 0) return null;
+    return unnamed === opts.length
+      ? "League, nation and club appear as IDs because no verified names are loaded."
+      : "League, nation and club appear as IDs where no verified name is loaded.";
+  }, [leagues, nations, clubs]);
   const selectedCard = cards.find((c) => c.itemId === selected) ?? null;
   const set = <K extends keyof CardFilters>(k: K, v: CardFilters[K]) => {
     setFilters((f) => ({ ...f, [k]: v }));
@@ -106,7 +138,7 @@ export function Club() {
               <input
                 id={ids.search}
                 type="search"
-                placeholder="Name, #reference or item ID"
+                placeholder="Player, club, league, #reference or item ID"
                 value={filters.search}
                 onChange={(e) => {
                   set("search", e.target.value);
@@ -190,7 +222,7 @@ export function Club() {
                   <option value="">Any</option>
                   {leagues.map((o) => (
                     <option key={o.value} value={o.value}>
-                      {o.value} ({o.count})
+                      {o.label === null ? o.value : `${o.label} · ${String(o.value)}`} ({o.count})
                     </option>
                   ))}
                 </select>
@@ -206,7 +238,7 @@ export function Club() {
                   <option value="">Any</option>
                   {nations.map((o) => (
                     <option key={o.value} value={o.value}>
-                      {o.value} ({o.count})
+                      {o.label === null ? o.value : `${o.label} · ${String(o.value)}`} ({o.count})
                     </option>
                   ))}
                 </select>
@@ -222,7 +254,7 @@ export function Club() {
                   <option value="">Any</option>
                   {clubs.map((o) => (
                     <option key={o.value} value={o.value}>
-                      {o.value} ({o.count})
+                      {o.label === null ? o.value : `${o.label} · ${String(o.value)}`} ({o.count})
                     </option>
                   ))}
                 </select>
@@ -294,8 +326,8 @@ export function Club() {
           </details>
 
           <p className="muted small" aria-live="polite">
-            Showing {shown.length} of {cards.length} cards. League, nation and club appear as IDs
-            because no verified names are loaded.
+            Showing {shown.length} of {cards.length} cards.
+            {affiliationNote === null ? null : ` ${affiliationNote}`}
           </p>
 
           {shown.length === 0 ? (

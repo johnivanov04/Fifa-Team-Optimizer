@@ -68,6 +68,11 @@ export type MatchStatus =
 
 export type CardMatchStatus = MatchStatus | "base-version-only";
 
+export interface PlayStyleNames {
+  readonly base: readonly string[];
+  readonly plus: readonly string[];
+}
+
 export interface FieldConflict {
   readonly field: string;
   /** The value that was kept (from the owned card). */
@@ -92,14 +97,25 @@ export interface EnrichedPlayer {
   readonly modifiedFromReference: boolean;
   readonly fields: {
     readonly name: Resolved<string>;
+    /** Short or common name (e.g. the name printed on the card). */
+    readonly commonName: Resolved<string>;
     readonly heightCm: Resolved<number>;
     readonly bodyType: Resolved<string>;
     readonly versionName: Resolved<string>;
     readonly classification: Resolved<CardClassification>;
     readonly detailedAttributes: Resolved<DetailedAttributes>;
+    /**
+     * Named PlayStyles of the exact card version. "verified" only when every
+     * owned trait code decodes through a verified mapping to exactly these
+     * names; otherwise "inferred" (the names describe the reference card, and
+     * equal counts do not prove the owned card has the same PlayStyles).
+     */
+    readonly playStyleNames: Resolved<PlayStyleNames>;
     readonly skillMoves: Resolved<number>;
     readonly weakFoot: Resolved<number>;
     readonly preferredFoot: Resolved<PreferredFoot>;
+    /** AcceleRATE of the exact card version; withheld when the owned card differs. */
+    readonly accelerateType: Resolved<string>;
   };
   /** Every numeric code on the owned card, resolved or explicitly unresolved. */
   readonly codes: {
@@ -134,6 +150,8 @@ export function enrichPlayer(owned: OwnedPlayer, catalog: MetadataCatalog): Enri
   const resolveAll = (domain: CodeDomain, codes: readonly number[]): CodeResolution[] =>
     codes.map((c) => catalog.codes.resolve(domain, c));
 
+  const playStyleCodes = resolveAll("playStyle", owned.playStyles.base);
+  const playStylePlusCodes = resolveAll("playStylePlus", owned.playStyles.plus);
   const skillMovesCode = resolve("skillMoves", owned.skillMovesCode);
   const weakFootCode = resolve("weakFoot", owned.weakFootCode);
   const footCode = resolve("preferredFoot", owned.preferredFootCode);
@@ -149,14 +167,24 @@ export function enrichPlayer(owned: OwnedPlayer, catalog: MetadataCatalog): Enri
     modifiedFromReference,
     fields: {
       name: fromPlayer(player.record, (p) => p.name.display),
+      commonName: fromPlayer(player.record, (p) => p.name.common),
       heightCm: fromPlayer(player.record, (p) => p.heightCm),
       bodyType: fromPlayer(player.record, (p) => p.bodyType),
       versionName: fromExactCard(card, (c) => c.versionName),
       classification: fromCard(card, (c) => c.classification, "classification"),
       detailedAttributes: detailedAttributes(card, modifiedFromReference),
+      playStyleNames: playStyleNames(
+        card,
+        modifiedFromReference,
+        playStyleCodes,
+        playStylePlusCodes,
+      ),
       skillMoves: codedStars(skillMovesCode, card, (c) => c.skillMoves, "skill moves"),
       weakFoot: codedStars(weakFootCode, card, (c) => c.weakFoot, "weak foot"),
       preferredFoot: preferredFoot(footCode, player.record),
+      accelerateType: modifiedFromReference
+        ? missing("owned card differs from the reference; reference AcceleRATE withheld")
+        : fromExactCard(card, (c) => c.accelerateType),
     },
     codes: {
       nation: resolve("nation", owned.affiliation.nationId),
@@ -167,8 +195,8 @@ export function enrichPlayer(owned: OwnedPlayer, catalog: MetadataCatalog): Enri
       skillMoves: skillMovesCode,
       weakFoot: weakFootCode,
       preferredFoot: footCode,
-      playStyles: resolveAll("playStyle", owned.playStyles.base),
-      playStylesPlus: resolveAll("playStylePlus", owned.playStyles.plus),
+      playStyles: playStyleCodes,
+      playStylesPlus: playStylePlusCodes,
       rolesPlus: resolveAll("rolePlus", owned.roles.plus),
       rolesPlusPlus: resolveAll("rolePlusPlus", owned.roles.plusPlus),
     },
@@ -295,6 +323,58 @@ function detailedAttributes(card: CardMatch, modified: boolean): Resolved<Detail
 }
 
 /**
+ * Named PlayStyles never come from another card version, and are withheld
+ * when the owned card differs from its reference. They are "verified" only
+ * when the owned trait codes decode (through verified mappings) to exactly
+ * the reference names; a matching count alone is not evidence.
+ */
+function playStyleNames(
+  card: CardMatch,
+  modified: boolean,
+  base: readonly CodeResolution[],
+  plus: readonly CodeResolution[],
+): Resolved<PlayStyleNames> {
+  if (!card.exact) {
+    return missing(
+      card.base
+        ? "PlayStyles are not borrowed from another version of the player"
+        : cardMissingReason(card),
+    );
+  }
+  const names = card.exact.record.playStyleNames;
+  if (!names) return missing("not in card metadata");
+  if (modified) {
+    return missing(
+      "owned card differs from the reference (Evolution, update, or stale data); reference PlayStyles withheld",
+    );
+  }
+  type ResolvedCode = Extract<CodeResolution, { status: "resolved" }>;
+  const labels = (rs: readonly CodeResolution[]): string[] | null =>
+    rs.every((r): r is ResolvedCode => r.status === "resolved") ? rs.map((r) => r.label) : null;
+  const ownedBase = labels(base);
+  const ownedPlus = labels(plus);
+  const value = { base: [...names.base], plus: [...names.plus] };
+  if (
+    ownedBase &&
+    ownedPlus &&
+    canonicalJson(sorted(ownedBase)) === canonicalJson(sorted(names.base)) &&
+    canonicalJson(sorted(ownedPlus)) === canonicalJson(sorted(names.plus))
+  ) {
+    return verified(value, "card-metadata", card.exact.source);
+  }
+  return {
+    status: "inferred",
+    value,
+    origin: "card-metadata",
+    source: card.exact.source,
+    reason:
+      ownedBase && ownedPlus
+        ? "owned PlayStyle codes decode to different names than the reference"
+        : "owned PlayStyle codes have no verified mapping, so the names cannot be confirmed for this item (equal counts are not proof)",
+  };
+}
+
+/**
  * Skill moves / weak foot: the owned card carries a raw code. A verified code
  * mapping decodes it ("verified"). Otherwise a reference star value cannot be
  * checked against the owned code, so it is "inferred".
@@ -365,6 +445,8 @@ const CARD_DEFINING = new Set([
   "faceAttributes",
   "playStyles.base",
   "playStyles.plus",
+  "playStyleNames.baseCount",
+  "playStyleNames.plusCount",
   "roles.plus",
   "roles.plusPlus",
 ]);
@@ -393,6 +475,10 @@ function compareWithReference(
       sorted(owned.playStyles.plus),
       ref.playStyles && sorted(ref.playStyles.plus),
     ],
+    // Named PlayStyles cannot be compared with owned codes, but a different
+    // count does prove the owned card differs (e.g. an Evolution added one).
+    ["playStyleNames.baseCount", owned.playStyles.base.length, ref.playStyleNames?.base.length],
+    ["playStyleNames.plusCount", owned.playStyles.plus.length, ref.playStyleNames?.plus.length],
     ["roles.plus", sorted(owned.roles.plus), ref.roles && sorted(ref.roles.plus)],
     ["roles.plusPlus", sorted(owned.roles.plusPlus), ref.roles && sorted(ref.roles.plusPlus)],
     ["affiliation.clubId", owned.affiliation.clubId, ref.affiliation?.clubId],

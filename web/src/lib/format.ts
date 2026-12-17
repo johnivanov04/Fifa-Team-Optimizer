@@ -120,3 +120,12 @@ export const CLASSIFICATION_LABEL: Readonly<Record<string, string>> = {
   "custom-boost": "Custom boost",
   unknown: "Not declared",
 };
+
+/** Calendar days (local time) since an ISO time: 0 = today, 1 = yesterday; null if unknown. */
+export function ageDays(iso: string | null, now: Date = new Date()): number | null {
+  if (iso === null) return null;
+  const t = new Date(iso);
+  if (Number.isNaN(t.getTime())) return null;
+  const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.max(0, Math.round((day(now) - day(t)) / 86_400_000));
+}

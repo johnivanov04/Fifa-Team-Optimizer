@@ -1,14 +1,58 @@
 /**
- * Writes synthetic club export files for the browser tests.
+ * Writes synthetic club export files for the browser tests, plus a synthetic
+ * metadata dataset naming two of the small club's cards. The web server is
+ * already running (Playwright starts it first) but loads metadata lazily, on
+ * the first club request.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { syntheticRawClub } from "../test/fixtures/rawClub.js";
 
 export const SMALL_CLUB = "test-results/e2e-files/synthetic-club.json";
 export const LARGE_CLUB = "test-results/e2e-files/synthetic-large-club.json";
+const METADATA = "test-results/e2e-data/metadata/synthetic-names.json";
+
+/** Names given to the two lowest-rated non-loan cards (never the first card shown). */
+export const NAMED = [
+  { display: "Zephyr Quillfeather", common: "Quillfeather", heightCm: 188 },
+  { display: "Ondine Marrowvale", common: "Marrowvale", heightCm: 171 },
+] as const;
+export const NAMED_LEAGUE = "Synthetic Premier Division";
 
 export default function setup(): void {
   mkdirSync("test-results/e2e-files", { recursive: true });
-  writeFileSync(SMALL_CLUB, JSON.stringify(syntheticRawClub({ size: 60, seed: 7 })));
+  const small = syntheticRawClub({ size: 60, seed: 7 });
+  writeFileSync(SMALL_CLUB, JSON.stringify(small));
   writeFileSync(LARGE_CLUB, JSON.stringify(syntheticRawClub({ size: 1200, seed: 3 })));
+
+  const items = (small as { itemData: Record<string, unknown>[] }).itemData
+    .filter((x) => x["loans"] === undefined)
+    .sort((a, b) => Number(a["rating"]) - Number(b["rating"]))
+    .slice(0, NAMED.length);
+  const evidence = {
+    source: "Synthetic browser-test fixture",
+    method: "Written by e2e/globalSetup.ts",
+    verifiedAt: "2026-12-15",
+  };
+  mkdirSync("test-results/e2e-data/metadata", { recursive: true });
+  writeFileSync(
+    METADATA,
+    JSON.stringify({
+      schemaVersion: 1,
+      provenance: {
+        sourceId: "e2e-synthetic",
+        sourceName: "Synthetic browser-test names",
+        license: "Test use only",
+        datasetVersion: "1",
+        retrievedAt: "2026-12-15T00:00:00Z",
+      },
+      players: items.map((x, i) => ({
+        assetId: x["assetId"],
+        name: { display: NAMED[i]?.display, common: NAMED[i]?.common },
+        heightCm: NAMED[i]?.heightCm,
+      })),
+      cards: [],
+      codes: { league: [{ code: items[0]?.["leagueId"], label: NAMED_LEAGUE, evidence }] },
+      formations: [],
+    }),
+  );
 }

@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { getFormation, FORMATIONS } from "../../src/chemistry/formations.js";
-import type { ClubCardDto } from "../../src/server/api.js";
+import type { CardMetadataDto, ClubCardDto } from "../../src/server/api.js";
 import {
   activeFilterCount,
   EMPTY_FILTERS,
@@ -13,15 +13,41 @@ import {
   matchesSearch,
   sortCards,
 } from "../../web/src/lib/filters.js";
-import { jobStateLabel, resultLabel, signed } from "../../web/src/lib/format.js";
+import { ageDays, jobStateLabel, resultLabel, signed } from "../../web/src/lib/format.js";
 import { budgetFor, longerBudget, managerOf, toRequest } from "../../web/src/lib/jobs.js";
 import { pitchLayout } from "../../web/src/lib/pitch.js";
 import { DEFAULT_SETTINGS } from "../../web/src/lib/settings.js";
+
+function noMetadata(over: Partial<CardMetadataDto> = {}): CardMetadataDto {
+  const none = { status: "unavailable" as const, value: null, note: "no metadata" };
+  const aff = { id: null, name: null, status: "unavailable" as const };
+  return {
+    name: none,
+    shortName: none,
+    versionName: none,
+    club: aff,
+    league: aff,
+    nation: aff,
+    heightCm: none,
+    preferredFoot: none,
+    skillMoves: none,
+    weakFoot: none,
+    accelerate: none,
+    detailedAttributes: none,
+    playStyles: none,
+    roles: { plus: [], plusPlus: [] },
+    source: null,
+    modifiedFromReference: false,
+    conflicts: [],
+    ...over,
+  };
+}
 
 function card(over: Partial<ClubCardDto> & { itemId: number }): ClubCardDto {
   return {
     ref: `#${String(over.itemId).slice(-6).padStart(6, "0")}`,
     name: null,
+    shortName: null,
     rating: 80,
     preferred: "CM",
     alternates: [],
@@ -47,6 +73,7 @@ function card(over: Partial<ClubCardDto> & { itemId: number }): ClubCardDto {
     locked: false,
     excluded: false,
     keyAttributes: [],
+    metadata: noMetadata(),
     media: { portraitUrl: null, clubBadgeUrl: null, nationFlagUrl: null },
     ...over,
   };
@@ -146,9 +173,58 @@ describe("filters", () => {
 
   it("lists ID options by frequency", () => {
     expect(idOptions(CARDS, (c) => c.leagueId)).toEqual([
-      { value: 10, count: 4 },
-      { value: 11, count: 1 },
+      { value: 10, count: 4, label: null },
+      { value: 11, count: 1, label: null },
     ]);
+  });
+
+  it("labels ID options with known names", () => {
+    const named = CARDS.map((c) =>
+      c.leagueId === 11
+        ? { ...c, metadata: noMetadata({ league: { id: 11, name: "Second", status: "verified" } }) }
+        : c,
+    );
+    expect(
+      idOptions(
+        named,
+        (c) => c.leagueId,
+        (c) => c.metadata.league.name,
+      ),
+    ).toEqual([
+      { value: 10, count: 4, label: null },
+      { value: 11, count: 1, label: "Second" },
+    ]);
+  });
+
+  it("finds players by short name, accent-free spelling, version and affiliation names", () => {
+    const c = card({
+      itemId: 4100000009,
+      name: "Élodie Brûlé Vantorre",
+      shortName: "Brûlé",
+      metadata: noMetadata({
+        versionName: { status: "verified", value: "Team of the Week", note: null },
+        club: { id: 1, name: "Synthetic FC", status: "verified" },
+        league: { id: 10, name: "Synthetic League", status: "verified" },
+      }),
+    });
+    for (const q of [
+      "brule",
+      "BRÛLÉ",
+      "vantorre",
+      "team of the",
+      "synthetic fc",
+      "synthetic league",
+    ])
+      expect(matchesSearch(c, q)).toBe(true);
+    expect(matchesSearch(c, "quillfeather")).toBe(false);
+    // An inferred version name is not searchable.
+    const inferred = card({
+      itemId: 4100000010,
+      metadata: noMetadata({
+        versionName: { status: "inferred", value: "Hidden Version", note: "x" },
+      }),
+    });
+    expect(matchesSearch(inferred, "hidden")).toBe(false);
   });
 });
 
@@ -271,5 +347,17 @@ describe("labels", () => {
     expect(signed(-0.0001)).toBe("0.00");
     expect(signed(1.234)).toBe("+1.23");
     expect(signed(-2, 0)).toBe("-2");
+  });
+});
+
+describe("metadata freshness", () => {
+  it("counts calendar days in local time, not 24-hour periods", () => {
+    const now = new Date(2026, 11, 15, 20, 0);
+    expect(ageDays(new Date(2026, 11, 15, 1, 0).toISOString(), now)).toBe(0);
+    // 22 hours earlier but on the previous calendar day: yesterday, not today.
+    expect(ageDays(new Date(2026, 11, 14, 22, 0).toISOString(), now)).toBe(1);
+    expect(ageDays(new Date(2026, 11, 1, 12, 0).toISOString(), now)).toBe(14);
+    expect(ageDays(null, now)).toBeNull();
+    expect(ageDays("not a date", now)).toBeNull();
   });
 });

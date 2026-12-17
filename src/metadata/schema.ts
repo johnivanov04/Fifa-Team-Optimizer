@@ -61,7 +61,10 @@ const CardMetadataSchema = z.strictObject({
   skillMoves: stars.exactOptional(),
   weakFoot: stars.exactOptional(),
   playStyles: z.strictObject({ base: z.array(code), plus: z.array(code) }).exactOptional(),
+  playStyleNames: z.strictObject({ base: z.array(text), plus: z.array(text) }).exactOptional(),
   roles: z.strictObject({ plus: z.array(code), plusPlus: z.array(code) }).exactOptional(),
+  accelerateType: text.exactOptional(),
+  retrievedAt: z.iso.datetime({ offset: true }).exactOptional(),
   affiliation: z
     .strictObject({
       clubId: code.exactOptional(),

@@ -71,14 +71,17 @@ export interface EnrichmentReport {
 
 const FIELD_NAMES: readonly FieldName[] = [
   "name",
+  "commonName",
   "heightCm",
   "bodyType",
   "versionName",
   "classification",
   "detailedAttributes",
+  "playStyleNames",
   "skillMoves",
   "weakFoot",
   "preferredFoot",
+  "accelerateType",
 ];
 
 /** Code resolutions of one card, grouped by lookup domain. */

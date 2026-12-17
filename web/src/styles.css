@@ -1917,3 +1917,35 @@ textarea:focus-visible {
     font-size: 1.25rem;
   }
 }
+
+/* Reference metadata (player drawer) */
+.chip-plus {
+  border-color: var(--muted);
+  font-weight: 600;
+}
+.attr-grid {
+  list-style: none;
+  margin: 6px 0 10px;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 4px 12px;
+}
+.attr-cell {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.85rem;
+}
+.attr-l {
+  color: var(--muted);
+}
+.attr-v {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+section[aria-label="Reference metadata"] h4 {
+  margin: 16px 0 6px;
+}

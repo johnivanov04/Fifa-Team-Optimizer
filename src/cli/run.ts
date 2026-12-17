@@ -1,6 +1,7 @@
 /**
  * CLI implementation with injected I/O so it can be tested in-process.
  */
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { summarizeClub } from "../analysis/summary.js";
 import { calculateChemistry } from "../chemistry/engine.js";
@@ -50,6 +51,25 @@ import { DEFAULT_SNAPSHOT_DIR, SnapshotNotFoundError, SnapshotStore } from "../s
 import { computeSyncStatus, syncToStore } from "../sync/sync.js";
 import { CHEMISTRY_NOTE, formatChemistry, formatFormations } from "./chemistryReport.js";
 import { formatOptimization, OPTIMIZE_NOTE } from "./optimizeReport.js";
+import { DATAFLUXOR_SOURCE_ID } from "../metadata/datafluxor/dataset.js";
+import {
+  DEFAULT_DATAFLUXOR_DIR,
+  DEFAULT_METADATA_DIR,
+  readCacheTimes,
+  runDataFluxorImport,
+  type DataFluxorIO,
+} from "./datafluxorImport.js";
+import {
+  DEFAULT_LICENSE_PATH,
+  evaluateLicense,
+  readLicenseConfig,
+} from "../metadata/datafluxor/license.js";
+import {
+  CatalogueStatsSchema,
+  planImport,
+  type CatalogueStats,
+} from "../metadata/datafluxor/planner.js";
+import { formatImportPlan } from "./importPlanReport.js";
 import {
   formatConflicts,
   formatCoverage,
@@ -88,6 +108,8 @@ export interface CliIO {
   readonly now?: () => Date;
   /** Cancels an in-progress import (e.g. on Ctrl-C). */
   readonly signal?: AbortSignal;
+  /** Test seam for datafluxor-import's network layer; production passes none. */
+  readonly datafluxor?: DataFluxorIO;
 }
 
 /** Exit codes. */
@@ -116,6 +138,8 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club compare-players <position> <itemId> <itemId> [more...] [options]
        fc27-club score-coverage [options]
        fc27-club optimize [options]
+       fc27-club import-plan [options]
+       fc27-club datafluxor-import [options]
 
 Commands:
   report      Parse club export file(s) and print an import report. Saves nothing.
@@ -139,6 +163,14 @@ Commands:
   compare-players  Compare owned cards for a position, with explanations.
   score-coverage   Report which scoring components have data.
   optimize    Find the best starting XI(s) for the snapshot's cards.
+  import-plan Estimate the DataFluxor requests a metadata import of the
+              snapshot's cards would need, and show the license gate.
+              Offline: makes no requests and imports nothing.
+  datafluxor-import
+              Enrich the snapshot's cards from DataFluxor. Live requests
+              need a granted license, a request ledger, DATAFLUXOR_API_KEY
+              and --approve-requests covering the plan's hard maximum.
+              --from-saved rebuilds from locally saved responses (no request).
 
 Multiple files are merged and de-duplicated by item ID.
 
@@ -197,7 +229,29 @@ Optimize options:
                            HiGHS for chemistry objectives, branch-and-bound
                            for quality-only or if HiGHS is unavailable).
   --explain                Explain every selection.
+Import-plan options:
+  --snapshot <ref>         Snapshot to plan for (default "latest").
+  --metadata <file>        Existing DataFluxor dataset(s) used as a cache.
+  --max-age-days <n>       Refetch cached metadata older than n days (default 30).
+  --catalogue <file>       JSON {"total": n, "byGroup": {...}} catalogue counts,
+                           for the bulk strategies' estimates.
+  --remaining-credits <n>  Credits left; the plan is checked against it.
+  --max-pages <n>          Pages per league partition before truncation (default 2).
+  --license <file>         License configuration (default
+                           ${DEFAULT_LICENSE_PATH}).
+  --cache-dir <dir>        DataFluxor record cache and ledger directory (default
+                           ${DEFAULT_DATAFLUXOR_DIR}).
   --json                   Print machine-readable JSON.
+
+DataFluxor import options (also --snapshot, --license, --cache-dir,
+--max-age-days, --max-pages):
+  --approve-requests <n>   Requests approved for this run; must cover the plan's
+                           hard maximum. Required for any live request.
+  --strategy <id>          league-partitions (default) or per-card.
+  --from-saved <file>      Saved response file to cache (repeat for several);
+                           makes no request.
+  --init-allowance <n>     Create the request ledger with n credits remaining.
+  --metadata-dir <dir>     Where the dataset is written (default ${DEFAULT_METADATA_DIR}).
   -h, --help               Show this help.
 
 ${LIVE_SYNC_NOTE}
@@ -226,7 +280,9 @@ type Command =
   | "rank-all"
   | "compare-players"
   | "score-coverage"
-  | "optimize";
+  | "optimize"
+  | "import-plan"
+  | "datafluxor-import";
 
 const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   report: ["expected-total", "diagnostics", "json"],
@@ -294,6 +350,31 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "explain",
     "solver",
   ],
+  "import-plan": [
+    "store",
+    "snapshot",
+    "metadata",
+    "max-age-days",
+    "catalogue",
+    "remaining-credits",
+    "max-pages",
+    "license",
+    "cache-dir",
+    "json",
+  ],
+  "datafluxor-import": [
+    "store",
+    "snapshot",
+    "license",
+    "cache-dir",
+    "metadata-dir",
+    "max-age-days",
+    "max-pages",
+    "approve-requests",
+    "strategy",
+    "from-saved",
+    "init-allowance",
+  ],
 };
 
 function isCommand(value: string | undefined): value is Command {
@@ -347,6 +428,17 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         "time-limit": { type: "string" },
         explain: { type: "boolean" },
         solver: { type: "string" },
+        "max-age-days": { type: "string" },
+        catalogue: { type: "string" },
+        "remaining-credits": { type: "string" },
+        "max-pages": { type: "string" },
+        license: { type: "string" },
+        "cache-dir": { type: "string" },
+        "metadata-dir": { type: "string" },
+        "approve-requests": { type: "string" },
+        strategy: { type: "string" },
+        "from-saved": { type: "string", multiple: true },
+        "init-allowance": { type: "string" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -480,6 +572,58 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
       case "optimize":
         requireArgs(args, 0, "optimize takes options only");
         return await runOptimize(values, store, json, io);
+      case "import-plan": {
+        requireArgs(args, 0, "import-plan takes options only");
+        const maxPages = optionalCount(values["max-pages"], "--max-pages");
+        if (maxPages === 0) throw new UsageError("--max-pages must be at least 1.");
+        return await runImportPlan(
+          {
+            store,
+            json,
+            snapshotRef: values.snapshot ?? "latest",
+            metadata: values.metadata ?? [],
+            maxAgeDays: optionalCount(values["max-age-days"], "--max-age-days"),
+            catalogue: values.catalogue,
+            remainingCredits: optionalCount(values["remaining-credits"], "--remaining-credits"),
+            maxPages,
+            licensePath: values.license ?? DEFAULT_LICENSE_PATH,
+            cacheDir: values["cache-dir"] ?? DEFAULT_DATAFLUXOR_DIR,
+          },
+          io,
+        );
+      }
+      case "datafluxor-import": {
+        requireArgs(args, 0, "datafluxor-import takes options only");
+        const strategy = values.strategy;
+        if (strategy !== undefined && strategy !== "league-partitions" && strategy !== "per-card") {
+          throw new UsageError("--strategy must be league-partitions or per-card.");
+        }
+        const maxPages = optionalCount(values["max-pages"], "--max-pages");
+        if (maxPages === 0) throw new UsageError("--max-pages must be at least 1.");
+        const cacheDir = values["cache-dir"] ?? DEFAULT_DATAFLUXOR_DIR;
+        const initAllowance = optionalCount(values["init-allowance"], "--init-allowance");
+        const snapshot =
+          initAllowance === undefined ? await store.resolve(values.snapshot ?? "latest") : null;
+        return await runDataFluxorImport({
+          owned: snapshot?.players ?? [],
+          snapshotId: snapshot?.id ?? "",
+          licensePath: values.license ?? DEFAULT_LICENSE_PATH,
+          datafluxorDir: cacheDir,
+          metadataDir: values["metadata-dir"] ?? DEFAULT_METADATA_DIR,
+          ledgerPath: join(cacheDir, "request-ledger.json"),
+          fromSaved: values["from-saved"] ?? [],
+          approveRequests: optionalCount(values["approve-requests"], "--approve-requests"),
+          initAllowance,
+          strategy,
+          maxPages,
+          maxAgeDays: optionalCount(values["max-age-days"], "--max-age-days"),
+          now: io.now ?? (() => new Date()),
+          readFile: io.readFile,
+          stdout: io.stdout,
+          stderr: io.stderr,
+          ...(io.datafluxor ? { network: io.datafluxor } : {}),
+        });
+      }
       case "enrich":
       case "coverage":
       case "unresolved":
@@ -720,6 +864,124 @@ async function runEnrichment(
       break;
   }
   return EXIT_OK;
+}
+
+// --- import-plan ----------------------------------------------------------------
+
+async function runImportPlan(
+  opts: {
+    store: SnapshotStore;
+    json: boolean;
+    snapshotRef: string;
+    metadata: readonly string[];
+    maxAgeDays: number | undefined;
+    catalogue: string | undefined;
+    remainingCredits: number | undefined;
+    maxPages: number | undefined;
+    licensePath: string;
+    cacheDir: string;
+  },
+  io: CliIO,
+): Promise<number> {
+  const snapshot = await opts.store.resolve(opts.snapshotRef);
+  const load = await loadCatalog(opts.metadata, io);
+  if (!load.ok) return load.exitCode;
+
+  // Only real DataFluxor datasets count as cache; synthetic ones never do.
+  const cached = new Map<number, string>();
+  for (const { dataset } of load.loaded) {
+    if (dataset.provenance.sourceId !== DATAFLUXOR_SOURCE_ID) continue;
+    for (const c of dataset.cards) {
+      const prev = cached.get(c.resourceId);
+      if (prev === undefined || prev < dataset.provenance.retrievedAt) {
+        cached.set(c.resourceId, dataset.provenance.retrievedAt);
+      }
+    }
+  }
+
+  // The record cache (written by datafluxor-import) carries per-card times.
+  for (const [id, at] of await readCacheTimes(opts.cacheDir, io.readFile)) {
+    const prev = cached.get(id);
+    if (prev === undefined || prev < at) cached.set(id, at);
+  }
+  const ledger = await readLedgerSummary(join(opts.cacheDir, "request-ledger.json"), io.readFile);
+  const remainingCredits = opts.remainingCredits ?? ledger?.remaining;
+
+  let catalogue: CatalogueStats | undefined;
+  if (opts.catalogue !== undefined) {
+    let data: unknown;
+    try {
+      data = JSON.parse(await io.readFile(opts.catalogue)) as unknown;
+    } catch (err) {
+      io.stderr(`Cannot read catalogue file ${opts.catalogue}: ${errorMessage(err)}\n`);
+      return EXIT_USAGE;
+    }
+    const parsed = CatalogueStatsSchema.safeParse(data);
+    if (!parsed.success) {
+      io.stderr(
+        `Catalogue file ${opts.catalogue} is invalid: ${parsed.error.issues[0]?.message ?? ""}\n`,
+      );
+      return EXIT_USAGE;
+    }
+    catalogue = parsed.data;
+  }
+
+  const now = (io.now ?? (() => new Date()))();
+  const plan = planImport({
+    owned: snapshot.players,
+    cached,
+    now,
+    ...(opts.maxAgeDays === undefined ? {} : { maxAgeDays: opts.maxAgeDays }),
+    ...(catalogue === undefined ? {} : { catalogue }),
+    ...(remainingCredits === undefined ? {} : { remainingCredits }),
+    ...(opts.maxPages === undefined ? {} : { maxPagesPerPartition: opts.maxPages }),
+  });
+  const { config, problem } = await readLicenseConfig(opts.licensePath, io.readFile);
+  const decision = evaluateLicense(config, { now, transportKind: "network" });
+  const license =
+    problem === null || decision.allowed
+      ? decision
+      : { allowed: false as const, reasons: [problem, ...decision.reasons] };
+
+  io.stdout(
+    opts.json
+      ? JSON.stringify(
+          {
+            snapshotId: snapshot.id,
+            plan,
+            license,
+            requestsMade: 0,
+            ledger,
+            networkImportAvailable: license.allowed && ledger !== null,
+          },
+          null,
+          2,
+        ) + "\n"
+      : formatImportPlan(plan, license, snapshot.id) +
+          (ledger === null
+            ? "Request ledger: none (create one with datafluxor-import --init-allowance <n>).\n"
+            : `Request ledger: ${ledger.used} used, ${ledger.remaining} credits remaining.\n`),
+  );
+  return EXIT_OK;
+}
+
+/** Used and remaining credits from the request ledger, or null when there is none. */
+async function readLedgerSummary(
+  path: string,
+  read: (path: string) => Promise<string>,
+): Promise<{ used: number; remaining: number; credits: number } | null> {
+  try {
+    const d = JSON.parse(await read(path)) as {
+      used?: unknown;
+      allowance?: { credits?: unknown };
+    };
+    const used = typeof d.used === "number" ? d.used : null;
+    const credits = typeof d.allowance?.credits === "number" ? d.allowance.credits : null;
+    if (used === null || credits === null) return null;
+    return { used, credits, remaining: Math.max(0, credits - used) };
+  } catch {
+    return null;
+  }
 }
 
 // --- chemistry ------------------------------------------------------------------

@@ -128,8 +128,19 @@ export interface CardMetadata {
   readonly detailedAttributes?: DetailedAttributes;
   readonly skillMoves?: number;
   readonly weakFoot?: number;
+  /** EA PlayStyle codes (same numbering as the owned card's baseTraits/iconTraits). */
   readonly playStyles?: { readonly base: readonly number[]; readonly plus: readonly number[] };
+  /**
+   * PlayStyle names as published by the source, for sources that name
+   * PlayStyles instead of using EA codes. Never compared with owned codes as
+   * if they were the same thing: equal counts do not prove equal identities.
+   */
+  readonly playStyleNames?: { readonly base: readonly string[]; readonly plus: readonly string[] };
   readonly roles?: { readonly plus: readonly number[]; readonly plusPlus: readonly number[] };
+  /** When this card's reference data was retrieved (ISO), if the source tracks it per card. */
+  readonly retrievedAt?: string;
+  /** AcceleRATE type as published by the source (e.g. "CONTROLLED"). */
+  readonly accelerateType?: string;
   readonly affiliation?: {
     readonly clubId?: number;
     readonly leagueId?: number;

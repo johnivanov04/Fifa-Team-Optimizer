@@ -331,6 +331,36 @@ describe("older saved squads", () => {
 });
 
 describe("comparison runs", () => {
+  it("are listed even when read while the result file is still being written", async () => {
+    // Regression: the job state flips to "finished" before the result is
+    // persisted. Hold the write open and read the list in that window.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const original = s.app.state.saveResult.bind(s.app.state);
+    s.app.state.saveResult = async (r) => {
+      await gate;
+      return original(r);
+    };
+    try {
+      const start = await api<JobDto>(s.base, "/api/optimize", {
+        body: { ...OPT, count: 1, purpose: "comparison" },
+      });
+      const done = await finished(start.body.id);
+      let settled = false;
+      const listing = s.app.results().then((l) => {
+        settled = true;
+        return l;
+      });
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+      expect(settled).toBe(false); // waits for the pending write instead of answering early
+      release();
+      expect((await listing).find((x) => x.id === done.id)?.purpose).toBe("comparison");
+    } finally {
+      release();
+      s.app.state.saveResult = original;
+    }
+  }, 60_000);
+
   it("are persisted but never become the most recent result", async () => {
     const before = (await api<ResultRecordDto>(s.base, "/api/results/latest")).body.id;
     const start = await api<JobDto>(s.base, "/api/optimize", {

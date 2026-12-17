@@ -40,11 +40,32 @@ export interface SortSpec {
 
 const tri = (t: Tri, v: boolean) => t === "any" || (t === "yes") === v;
 
-/** Matches the verified name, the local reference ("#123456") or the item ID. */
+/** Lower-case, accents removed, so "Mbappe" finds "Mbappé". */
+function fold(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+}
+
+/**
+ * Matches verified player names (full or short), the card version, known
+ * club/league/nation names, the local reference ("#123456") or the item ID.
+ */
 export function matchesSearch(card: ClubCardDto, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (q === "") return true;
-  if (card.name?.toLowerCase().includes(q)) return true;
+  const fq = fold(q);
+  const m = card.metadata;
+  const names = [
+    card.name,
+    card.shortName,
+    m.versionName.status === "verified" ? m.versionName.value : null,
+    m.club.name,
+    m.league.name,
+    m.nation.name,
+  ];
+  if (names.some((n) => n !== null && fold(n).includes(fq))) return true;
   const ref = card.ref.toLowerCase();
   if (ref.includes(q) || ref.slice(1).includes(q.replace(/^#/, ""))) return true;
   return String(card.itemId).includes(q.replace(/^#/, ""));
@@ -98,20 +119,27 @@ export function sortCards(cards: readonly ClubCardDto[], sort: SortSpec): ClubCa
 export interface Option {
   readonly value: number;
   readonly count: number;
+  /** Known name for the id, when a code mapping provides one. */
+  readonly label: string | null;
 }
 
 /** Distinct IDs with counts, most common first. */
 export function idOptions(
   cards: readonly ClubCardDto[],
   pick: (c: ClubCardDto) => number | null,
+  name: (c: ClubCardDto) => string | null = () => null,
 ): Option[] {
   const m = new Map<number, number>();
+  const labels = new Map<number, string>();
   for (const c of cards) {
     const v = pick(c);
-    if (v !== null) m.set(v, (m.get(v) ?? 0) + 1);
+    if (v === null) continue;
+    m.set(v, (m.get(v) ?? 0) + 1);
+    const n = name(c);
+    if (n !== null && !labels.has(v)) labels.set(v, n);
   }
   return [...m]
-    .map(([value, count]) => ({ value, count }))
+    .map(([value, count]) => ({ value, count, label: labels.get(value) ?? null }))
     .sort((a, b) => b.count - a.count || a.value - b.value);
 }
 

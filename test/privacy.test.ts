@@ -70,9 +70,15 @@ describe("no network access or credential handling in application code", () => {
     ["cookie access", /document\.cookie|set-cookie/i],
   ];
 
-  /** The local web server is the one place allowed to use node:http (inbound only). */
+  /**
+   * The local web server may listen with node:http (inbound only). The
+   * DataFluxor transport, used only by the CLI import, is the one module
+   * allowed to call fetch(); see the tests below for its own limits.
+   */
+  const TRANSPORT = join("src", "cli", "datafluxorHttp.ts");
   const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     [join("src", "server", "http.ts")]: ["node:http/https/net/tls/dgram"],
+    [TRANSPORT]: ["fetch()"],
   };
 
   it("src/ uses none of the forbidden APIs (the local server may listen with node:http)", async () => {
@@ -84,6 +90,91 @@ describe("no network access or credential handling in application code", () => {
         if (pattern.test(text) && !allowed.includes(name))
           hits.push(`${relative(ROOT, file)}: ${name}`);
       }
+    }
+    expect(hits).toEqual([]);
+  });
+
+  it("only the DataFluxor transport knows the provider host and reads the API key", async () => {
+    const hits: string[] = [];
+    for (const file of await sourceFiles(join(ROOT, "src"))) {
+      const rel = relative(ROOT, file);
+      const text = await readFile(file, "utf8");
+      if (rel !== TRANSPORT) {
+        if (/datafluxor\.com|X-API-Key/i.test(text))
+          hits.push(`${rel}: provider host or key header`);
+        if (text.includes("process.env") && rel !== join("src", "server", "main.ts"))
+          hits.push(`${rel}: environment access`);
+      }
+    }
+    expect(hits).toEqual([]);
+  });
+
+  it("the transport is pinned to one HTTPS origin, refuses redirects and never retries", async () => {
+    const text = await readFile(join(ROOT, TRANSPORT), "utf8");
+    expect(text.match(/https?:\/\/[^\s"'`]+/g)).toEqual(["https://datafluxor.com"]);
+    expect(text).toContain('redirect: "error"');
+    expect(text).toContain("AbortSignal.timeout(");
+    expect(text.match(/this\.#fetch\(/g)).toHaveLength(1);
+    expect(text).not.toMatch(/\bretry\s*\(|retries\s*[:=]\s*[1-9]/i);
+    expect(text).not.toMatch(/["']node:(https?|net|tls|dgram|http2|child_process)["']/);
+    // The key travels only in a header and is scrubbed from all output.
+    expect(text).toContain('"X-API-Key": this.#key');
+    expect(text).not.toMatch(/searchParams\.(set|append)\(/);
+  });
+
+  it("the local web server and the frontend never reach the DataFluxor transport", async () => {
+    // Follow relative imports transitively from every server and web entry.
+    const seen = new Set<string>();
+    const queue = [
+      ...(await sourceFiles(join(ROOT, "src", "server"))),
+      ...(await readdir(join(ROOT, "web", "src"), { recursive: true, withFileTypes: true }))
+        .filter((e) => e.isFile() && /\.tsx?$/.test(e.name))
+        .map((e) => join(e.parentPath, e.name)),
+    ];
+    while (queue.length > 0) {
+      const file = queue.pop();
+      if (file === undefined || seen.has(file)) continue;
+      seen.add(file);
+      let text: string;
+      try {
+        text = await readFile(file, "utf8");
+      } catch {
+        continue;
+      }
+      for (const m of text.matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+        const spec = m[1] ?? "";
+        const base = join(file, "..", spec);
+        queue.push(base.replace(/\.js$/, ".ts"), base.replace(/\.js$/, ".tsx"));
+      }
+    }
+    const reached = [...seen].map((f) => relative(ROOT, f));
+    expect(reached).toContain(join("src", "server", "app.ts"));
+    for (const forbidden of ["datafluxorHttp.ts", "datafluxorImport.ts", "requestLedger.ts"])
+      expect(reached.filter((f) => f.endsWith(forbidden))).toEqual([]);
+  });
+
+  it("the DataFluxor adapter ships no transport, host or credential handling", async () => {
+    const dir = join(ROOT, "src", "metadata", "datafluxor");
+    const hits: string[] = [];
+    for (const file of await sourceFiles(dir)) {
+      const text = await readFile(file, "utf8");
+      const rel = relative(ROOT, file);
+      if (/https?:\/\//.test(text)) hits.push(`${rel}: absolute URL`);
+      if (/datafluxor\.com/i.test(text)) hits.push(`${rel}: provider host`);
+      if (/process\.env|API_KEY|X-API-Key|\bBearer\b/i.test(text)) hits.push(`${rel}: credentials`);
+      if (/implements DataFluxorTransport|kind:\s*"network"/.test(text))
+        hits.push(`${rel}: network transport`);
+    }
+    expect(hits).toEqual([]);
+  });
+
+  it("test fixtures contain no provider host or saved provider responses", async () => {
+    const hits: string[] = [];
+    for (const file of await sourceFiles(join(ROOT, "test"))) {
+      if (file.endsWith("privacy.test.ts")) continue; // holds the patterns themselves
+      const text = await readFile(file, "utf8");
+      if (/datafluxor\.com|x-datafluxor|req_[0-9a-f]{16}/i.test(text))
+        hits.push(relative(ROOT, file));
     }
     expect(hits).toEqual([]);
   });

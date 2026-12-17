@@ -20,6 +20,11 @@ export function displayName(card: Pick<ClubCardDto, "name" | "ref">): string {
   return card.name ?? card.ref;
 }
 
+/** Shortest verified name for tight spaces (the pitch); otherwise the local reference. */
+export function pitchName(card: Pick<ClubCardDto, "name" | "shortName" | "ref">): string {
+  return card.shortName ?? card.name ?? card.ref;
+}
+
 export function ClubCard({
   card,
   onOpen,
@@ -118,7 +123,7 @@ export function PitchCard({
   highlight: boolean;
   interactive: boolean;
 }) {
-  const name = card ? displayName(card) : `Card ${String(slot.itemId)}`;
+  const name = card ? pitchName(card) : `Card ${String(slot.itemId)}`;
   const cls = [
     "mini",
     card ? tier(card) : "tier-base",

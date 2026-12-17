@@ -58,6 +58,76 @@ export interface CodeDto {
   readonly label: string | null;
 }
 
+/**
+ * How a metadata value is known:
+ *  - verified: from a reference record matched by id (or a verified code mapping);
+ *  - inferred: describes the reference card, but is not confirmed for this item;
+ *  - conflicting: sources, or the owned card and the reference, disagree;
+ *  - unavailable: no metadata provides it.
+ */
+export type MetaStatusDto = "verified" | "inferred" | "conflicting" | "unavailable";
+
+export interface MetaValueDto<T> {
+  readonly status: MetaStatusDto;
+  /** null when unavailable, or when a conflict leaves no usable value. */
+  readonly value: T | null;
+  /** Why the value is inferred, conflicting or unavailable. */
+  readonly note: string | null;
+}
+
+export interface AffiliationDto {
+  /** EA id from the owned card (authoritative). */
+  readonly id: number | null;
+  /** Name for that id from a code mapping; null when none is known. */
+  readonly name: string | null;
+  readonly status: MetaStatusDto;
+}
+
+export interface RoleDto {
+  readonly id: number;
+  /** Verified role name only; null until a verified role mapping exists. */
+  readonly name: string | null;
+}
+
+export interface CardMetadataDto {
+  readonly name: MetaValueDto<string>;
+  readonly shortName: MetaValueDto<string>;
+  readonly versionName: MetaValueDto<string>;
+  readonly club: AffiliationDto;
+  readonly league: AffiliationDto;
+  readonly nation: AffiliationDto;
+  readonly heightCm: MetaValueDto<number>;
+  readonly preferredFoot: MetaValueDto<"left" | "right">;
+  readonly skillMoves: MetaValueDto<number>;
+  readonly weakFoot: MetaValueDto<number>;
+  readonly accelerate: MetaValueDto<string>;
+  readonly detailedAttributes: MetaValueDto<
+    readonly { readonly key: string; readonly label: string; readonly value: number }[]
+  >;
+  /** Named PlayStyles. Display only: inferred names never add scoring bonuses. */
+  readonly playStyles: MetaValueDto<{
+    readonly base: readonly string[];
+    readonly plus: readonly string[];
+  }>;
+  /** Role ids from the owned card; names only where a verified mapping exists. */
+  readonly roles: { readonly plus: readonly RoleDto[]; readonly plusPlus: readonly RoleDto[] };
+  /** Where the card's reference data came from, and when it was retrieved. */
+  readonly source: {
+    readonly sourceId: string;
+    readonly sourceRef: string;
+    readonly datasetVersion: string;
+    readonly retrievedAt: string | null;
+  } | null;
+  /** The owned card differs from its reference (e.g. an Evolution); reference stats withheld. */
+  readonly modifiedFromReference: boolean;
+  /** Owned-vs-reference differences; the owned value is always the one used. */
+  readonly conflicts: readonly {
+    readonly field: string;
+    readonly owned: string;
+    readonly reference: string;
+  }[];
+}
+
 export interface PositionScoreDto {
   readonly position: string;
   readonly score: number;
@@ -69,6 +139,8 @@ export interface ClubCardDto {
   readonly ref: string;
   /** Verified name only; null when unknown (never guessed). */
   readonly name: string | null;
+  /** Verified short or common name (shown on the pitch); null when unknown. */
+  readonly shortName: string | null;
   readonly rating: number;
   readonly preferred: string;
   readonly alternates: readonly string[];
@@ -100,6 +172,8 @@ export interface ClubCardDto {
   readonly excluded: boolean;
   /** Face-attribute labels that contribute most to the best positional score. */
   readonly keyAttributes: readonly string[];
+  /** Reference metadata with its evidence status, source and freshness. */
+  readonly metadata: CardMetadataDto;
   /**
    * Reserved for licensed images, club badges and nation identifiers. Always
    * null until an authorized source exists; nothing is fetched or guessed.

@@ -7,6 +7,7 @@ import { errorText } from "../api.js";
 import { CLASSIFICATION_LABEL, fmt1, pct, TRADEABILITY_LABEL } from "../lib/format.js";
 import { useStore } from "../store.js";
 import type { ClubCardDto, CodeDto, DeclaredClassification } from "../types.js";
+import { MetadataPanel } from "./MetadataPanel.js";
 import { displayName } from "./PlayerCard.js";
 import { Badge, Drawer } from "./ui.js";
 
@@ -31,6 +32,11 @@ function Codes({ title, codes }: { title: string; codes: readonly CodeDto[] }) {
       )}
     </div>
   );
+}
+
+function affiliationText(name: string | null, id: number | null): string {
+  if (id === null) return "Unknown";
+  return name === null ? `ID ${String(id)}` : `${name} (ID ${String(id)})`;
 }
 
 const DECLARABLE: readonly (DeclaredClassification | "")[] = [
@@ -153,10 +159,7 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
           </div>
         ))}
       </div>
-      <p className="muted small">
-        Detailed attributes are not available: no verified metadata dataset provides them for this
-        card.
-      </p>
+      <MetadataPanel m={card.metadata} />
 
       <h3 className="detail-h">Positional suitability</h3>
       <p className="muted small">
@@ -188,12 +191,12 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
 
       <h3 className="detail-h">Chemistry</h3>
       <dl className="kv">
-        <dt>Club ID</dt>
-        <dd>{card.clubId ?? "Unknown"}</dd>
-        <dt>League ID</dt>
-        <dd>{card.leagueId ?? "Unknown"}</dd>
-        <dt>Nation ID</dt>
-        <dd>{card.nationId ?? "Unknown"}</dd>
+        <dt>Club</dt>
+        <dd>{affiliationText(card.metadata.club.name, card.clubId)}</dd>
+        <dt>League</dt>
+        <dd>{affiliationText(card.metadata.league.name, card.leagueId)}</dd>
+        <dt>Nation</dt>
+        <dd>{affiliationText(card.metadata.nation.name, card.nationId)}</dd>
       </dl>
       <label className="field">
         <span>Declared classification</span>
@@ -232,18 +235,10 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
                 : "Loan (terms unknown)"
             : "Not a loan"}
         </dd>
-        <dt>Skill moves</dt>
-        <dd>
-          {card.skillMovesCode === null
-            ? "Unknown"
-            : `Code ${String(card.skillMovesCode)} (not decoded)`}
-        </dd>
-        <dt>Weak foot</dt>
-        <dd>
-          {card.weakFootCode === null
-            ? "Unknown"
-            : `Code ${String(card.weakFootCode)} (not decoded)`}
-        </dd>
+        <dt>Skill moves code</dt>
+        <dd>{card.skillMovesCode === null ? "Unknown" : `Code ${String(card.skillMovesCode)}`}</dd>
+        <dt>Weak foot code</dt>
+        <dd>{card.weakFootCode === null ? "Unknown" : `Code ${String(card.weakFootCode)}`}</dd>
         <dt>Metadata coverage</dt>
         <dd>{pct(card.coverage)} of scoring components have data</dd>
       </dl>

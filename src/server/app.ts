@@ -744,6 +744,9 @@ export class App {
   }
 
   async results(): Promise<ResultSummaryDto[]> {
+    // A job reports "finished" before its result file is written; wait for
+    // in-flight writes so a list read right after completion includes it.
+    await Promise.all(this.#persisting.values());
     return (await this.state.listResults()).map((r) => {
       const best = r.result.lineups[0];
       return {
