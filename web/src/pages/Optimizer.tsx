@@ -8,8 +8,16 @@ import { api, errorText } from "../api.js";
 import { Compare } from "../components/Compare.js";
 import { LineupView, type EditingApi, type LineupSource } from "../components/LineupView.js";
 import { displayName } from "../components/PlayerCard.js";
+import { ScoringModeSelect } from "../components/ScoreBreakdown.js";
 import { Badge, Banner, Empty, Panel, Segmented, Spinner } from "../components/ui.js";
-import { dateTime, fmt3, jobStateLabel, resultLabel, seconds } from "../lib/format.js";
+import {
+  dateTime,
+  fmt3,
+  jobStateLabel,
+  resultLabel,
+  SCORING_MODE_LABEL,
+  seconds,
+} from "../lib/format.js";
 import {
   budgetFor,
   currentSettingsRequest,
@@ -226,6 +234,14 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                 ))}
               </select>
             </label>
+            <ScoringModeSelect
+              id="optimizer-scoring-mode"
+              value={s.scoringMode}
+              modes={meta?.scoringModes ?? []}
+              onChange={(m) => {
+                set("scoringMode", m);
+              }}
+            />
             <div className="field">
               <span>Objective</span>
               <Segmented
@@ -594,6 +610,20 @@ function ResultPanel({
   const stale = record.snapshot.newerSnapshotAt;
   const header = (
     <>
+      <p className="row small" aria-label="Scoring used">
+        <Badge tone={record.scoring.mode === "enhanced-experimental" ? "warn" : "neutral"}>
+          Scoring: {SCORING_MODE_LABEL[record.scoring.mode]}
+        </Badge>
+        {record.scoring.reference && (
+          <span className="muted">
+            reference {record.scoring.reference.id} (frozen{" "}
+            {dateTime(record.scoring.reference.createdAt)})
+          </span>
+        )}
+        {record.scoring.mode === "enhanced-experimental" && (
+          <span className="muted">PlayStyle points rest on inferred mappings.</span>
+        )}
+      </p>
       {!fromJob && (
         <p className="muted small">
           Saved result from {dateTime(record.savedAt)} · {record.profile.name} v

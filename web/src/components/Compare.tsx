@@ -1,10 +1,11 @@
 /**
- * Comparisons: run objective or tactical-profile variants (one at a time; the
- * server allows one job), then compare any two lineups in detail.
+ * Comparisons: run objective, tactical-profile or scoring-mode variants (one
+ * at a time; the server allows one job), then compare any two lineups in detail.
  *
  * Objectives share one scoring model, so their scores are comparable.
- * Tactical profiles use different scoring models, so their positional scores
- * and objectives are never compared directly.
+ * Tactical profiles and scoring modes use different scoring models, so their
+ * positional scores and objectives are never compared directly; scoring modes
+ * add a cross-evaluation matrix that scores every XI under every mode.
  */
 import { useMemo, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
@@ -13,10 +14,11 @@ import { fmt1, fmt2, fmt3, OBJECTIVE_LABEL } from "../lib/format.js";
 import { follow, toRequest } from "../lib/jobs.js";
 import { useStore } from "../store.js";
 import type { ClubCardDto, OptimizeRequestDto, ResultRecordDto } from "../types.js";
+import { CrossEvaluation } from "./CrossEvaluation.js";
 import { LineupDiff } from "./LineupDiff.js";
 import { Badge, Banner, Panel, Segmented, Spinner } from "./ui.js";
 
-type Kind = "objectives" | "profiles";
+type Kind = "objectives" | "profiles" | "modes";
 
 interface Run {
   readonly key: string;
@@ -39,6 +41,8 @@ export function candidatesOf(record: ResultRecordDto, prefix: string): Candidate
     profileName: record.profile.name,
     objective: record.settings.objective,
     chemistryWeight: record.settings.chemistryWeight,
+    scoringMode: record.scoring.mode,
+    scoringReferenceId: record.scoring.reference?.id ?? null,
   };
   for (const l of record.lineups) {
     const tag = record.lineups.length > 1 ? ` #${String(l.rank)}` : "";
@@ -64,6 +68,7 @@ export function Compare({
 }) {
   const { settings, prefs, snapshotId, meta, refreshResults } = useStore();
   const [kind, setKind] = useState<Kind>("objectives");
+  const [ranKind, setRanKind] = useState<Kind | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -84,6 +89,12 @@ export function Compare({
         label: OBJECTIVE_LABEL[o],
         patch: { objective: o },
       }));
+    if (kind === "modes")
+      return (meta?.scoringModes ?? []).map((m) => ({
+        key: m.id,
+        label: m.name,
+        patch: { scoringMode: m.id },
+      }));
     return (meta?.profiles ?? []).map((p) => ({
       key: p.id,
       label: p.name,
@@ -103,6 +114,7 @@ export function Compare({
     setError(null);
     stop.current = false;
     setRunning(true);
+    setRanKind(kind);
     const out: Run[] = variants.map((v) => ({
       key: v.key,
       label: v.label,
@@ -171,9 +183,8 @@ export function Compare({
   }, [record, runs]);
   const a = candidates.find((c) => c.key === aKey);
   const b = candidates.find((c) => c.key === bKey);
-  const shownKind: Kind = runs.some((r) => r.key === "quality" || r.key === "chemistry-first")
-    ? "objectives"
-    : "profiles";
+  const shownKind: Kind = ranKind ?? kind;
+  const ownScale = shownKind !== "objectives";
   const firstIds = new Set(
     runs.find((r) => r.record)?.record?.lineups[0]?.original.slots.map((s) => s.itemId) ?? [],
   );
@@ -190,6 +201,7 @@ export function Compare({
           options={[
             { value: "objectives", label: "Objectives" },
             { value: "profiles", label: "Tactical profiles" },
+            { value: "modes", label: "Scoring modes" },
           ]}
         />
       }
@@ -197,7 +209,9 @@ export function Compare({
       <p className="muted small">
         {kind === "objectives"
           ? "Runs balanced, maximum-quality and maximum-chemistry searches with your other settings (one lineup each)."
-          : "Runs one balanced search per tactical profile. Each profile scores players with its own weights."}{" "}
+          : kind === "modes"
+            ? "Runs one search per scoring mode with your other settings, then scores every recommended XI under every mode."
+            : "Runs one balanced search per tactical profile. Each profile scores players with its own weights."}{" "}
         Comparison runs are kept but do not replace your main result.
       </p>
       <div className="row">
@@ -230,7 +244,13 @@ export function Compare({
             <caption className="sr-only">Comparison runs</caption>
             <thead>
               <tr>
-                <th scope="col">{shownKind === "profiles" ? "Profile" : "Objective"}</th>
+                <th scope="col">
+                  {shownKind === "profiles"
+                    ? "Profile"
+                    : shownKind === "modes"
+                      ? "Scoring mode"
+                      : "Objective"}
+                </th>
                 <th scope="col" className="num">
                   Chemistry
                 </th>
@@ -238,7 +258,7 @@ export function Compare({
                   Avg OVR
                 </th>
                 <th scope="col" className="num">
-                  {shownKind === "profiles" ? "Avg score (own scale)" : "Avg score"}
+                  {ownScale ? "Avg score (own scale)" : "Avg score"}
                 </th>
                 {shownKind === "objectives" && (
                   <th scope="col" className="num">
@@ -263,7 +283,7 @@ export function Compare({
                     <th scope="row">{r.label}</th>
                     <td className="num">{l ? `${String(l.chemistry)}/33` : "—"}</td>
                     <td className="num">{avgOvr === null ? "—" : fmt1(avgOvr)}</td>
-                    <td className={`num${shownKind === "profiles" ? " muted" : ""}`}>
+                    <td className={`num${ownScale ? " muted" : ""}`}>
                       {l ? fmt2(l.meanPositionalScore) : "—"}
                     </td>
                     {shownKind === "objectives" && (
@@ -306,6 +326,15 @@ export function Compare({
           Profiles use different scoring models, so scores are shown on each profile's own scale and
           are not compared.
         </p>
+      )}
+      {shownKind === "modes" && !running && runs.some((r) => r.record) && (
+        <CrossEvaluation
+          runs={runs.flatMap((r) =>
+            r.record ? [{ mode: r.record.scoring.mode, label: r.label, record: r.record }] : [],
+          )}
+          modes={meta?.scoringModes ?? []}
+          cards={cards}
+        />
       )}
 
       {candidates.length >= 2 && (

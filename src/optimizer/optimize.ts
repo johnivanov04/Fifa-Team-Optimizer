@@ -249,8 +249,10 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
     if (scoreCache.has(k)) return scoreCache.get(k) ?? null;
     let v: number | null = null;
     if (scoreSource === "rating") v = card.rating;
-    else if (SCORING.has(position))
-      v = scorePlayer(card.scoring, position as ScoringPosition, req.scoringProfile).baselineScore;
+    else if (SCORING.has(position)) {
+      const s = scorePlayer(card.scoring, position as ScoringPosition, req.scoringProfile);
+      v = scoreSource === "baseline" ? s.baselineScore : s.enrichedScore;
+    }
     scoreCache.set(k, v);
     return v;
   };

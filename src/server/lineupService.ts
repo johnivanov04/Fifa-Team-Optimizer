@@ -20,10 +20,12 @@ import type { OwnedPlayer } from "../domain/player.js";
 import { toOptimizerCards } from "../optimizer/input.js";
 import { DEFAULT_CHEMISTRY_WEIGHT, LEXICOGRAPHIC_WEIGHT } from "../optimizer/optimize.js";
 import type { ObjectiveMode, OptimizerCard, RecommendedLineup } from "../optimizer/types.js";
-import { scorePlayer } from "../scoring/engine.js";
+import { modeScore, scorePlayer } from "../scoring/engine.js";
 import {
   SCORING_POSITIONS,
   type PlayerScore,
+  type ScoringCard,
+  type ScoringMode,
   type ScoringPosition,
   type ScoringProfile,
 } from "../scoring/types.js";
@@ -50,6 +52,12 @@ export interface LineupContext {
   readonly nowEpochSeconds: number;
   /** Loan policy used for validation (default: active loans allowed). */
   readonly loanPolicy?: "exclude" | "active";
+  /** Scoring mode (default baseline). Enhanced modes need `scoringCards` and a referenced profile. */
+  readonly scoringMode?: ScoringMode;
+  /** Mode-specific scoring cards by item ID (default: face attributes only). */
+  readonly scoringCards?: ReadonlyMap<number, ScoringCard>;
+  /** The scoring reference behind an enhanced mode (null for baseline). */
+  readonly scoringReferenceId?: string | null;
 }
 
 /** Constraints a manual replacement must respect (mirrors the optimizer's). */
@@ -78,7 +86,9 @@ interface Prepared {
 }
 
 function prepare(ctx: LineupContext, slots: readonly LineupSlotRef[]): Prepared {
-  const cards = new Map(toOptimizerCards(ctx.players, ctx.declared).map((c) => [c.itemId, c]));
+  const cards = new Map(
+    toOptimizerCards(ctx.players, ctx.declared, ctx.scoringCards).map((c) => [c.itemId, c]),
+  );
   for (const s of slots) {
     if (!ctx.formation.slots.some((f) => f.id === s.slotId))
       throw new LineupRequestError(`Unknown slot ${s.slotId} for ${ctx.formation.id}.`);
@@ -108,9 +118,13 @@ function toLineup(formation: Formation, cards: readonly OptimizerCard[]): Starti
   };
 }
 
-function scoreOf(card: OptimizerCard, position: string, profile: ScoringProfile): number | null {
+/** A card's positional score in the context's scoring mode (the optimizer's scoreFor, exactly). */
+function scoreOf(card: OptimizerCard, position: string, ctx: LineupContext): number | null {
   if (!card.chemistry.eligiblePositions.includes(position) || !SCORING.has(position)) return null;
-  return scorePlayer(card.scoring, position as ScoringPosition, profile).baselineScore;
+  return modeScore(
+    scorePlayer(card.scoring, position as ScoringPosition, ctx.profile),
+    ctx.scoringMode ?? "baseline",
+  );
 }
 
 function loanPolicyFor(p: "exclude" | "active" | undefined): LoanPolicy {
@@ -130,7 +144,7 @@ function metrics(
     const c = ordered[i];
     return {
       slotId: slot.id,
-      score: c ? scoreOf(c, slot.position, ctx.profile) : null,
+      score: c ? scoreOf(c, slot.position, ctx) : null,
       chemistry: chem.players[i]?.points ?? 0,
     };
   });
@@ -259,7 +273,10 @@ export function replaySteps(
 // --- display lineups ------------------------------------------------------------------
 
 /** The solver's lineup in display form, with its original optimality claim. */
-export function displayFromSolver(l: RecommendedLineup): DisplayLineupDto {
+export function displayFromSolver(
+  l: RecommendedLineup,
+  scoring: { readonly mode: ScoringMode; readonly referenceId: string | null },
+): DisplayLineupDto {
   return {
     rank: l.rank,
     origin: "solver",
@@ -285,6 +302,8 @@ export function displayFromSolver(l: RecommendedLineup): DisplayLineupDto {
     objectiveDescription: l.objectiveDescription,
     profileId: l.profileId,
     profileVersion: l.profileVersion,
+    scoringMode: scoring.mode,
+    scoringReferenceId: scoring.referenceId,
     chemistryProvisional: l.chemistryProvisional,
     chemistryAssumptions: l.chemistryAssumptions,
     valid: l.validation.valid,
@@ -339,6 +358,8 @@ export function displayEdited(
     objectiveDescription: original.objectiveDescription,
     profileId: ctx.profile.id,
     profileVersion: ctx.profile.version,
+    scoringMode: ctx.scoringMode ?? "baseline",
+    scoringReferenceId: ctx.scoringReferenceId ?? null,
     chemistryProvisional: m.dto.provisional,
     chemistryAssumptions: m.dto.assumptions,
     valid: m.dto.valid,
@@ -390,7 +411,7 @@ export function inspect(
   const inXi = new Set(ordered.map((c) => c.itemId));
   const eligible = [...cards.values()]
     .filter((c) => !inXi.has(c.itemId))
-    .map((c) => ({ c, v: scoreOf(c, slot.position, ctx.profile) }))
+    .map((c) => ({ c, v: scoreOf(c, slot.position, ctx) }))
     .filter((x): x is { c: OptimizerCard; v: number } => x.v !== null)
     .sort((a, b) => b.v - a.v || a.c.itemId - b.c.itemId);
   const alternatives = eligible.slice(0, maxAlternatives).map(({ c, v }) => {

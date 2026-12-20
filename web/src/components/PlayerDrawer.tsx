@@ -7,6 +7,7 @@ import { errorText } from "../api.js";
 import { CLASSIFICATION_LABEL, fmt1, pct, TRADEABILITY_LABEL } from "../lib/format.js";
 import { useStore } from "../store.js";
 import type { ClubCardDto, CodeDto, DeclaredClassification } from "../types.js";
+import { ScoreBreakdown } from "./ScoreBreakdown.js";
 import { MetadataPanel } from "./MetadataPanel.js";
 import { displayName } from "./PlayerCard.js";
 import { Badge, Drawer } from "./ui.js";
@@ -163,7 +164,8 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
 
       <h3 className="detail-h">Positional suitability</h3>
       <p className="muted small">
-        Heuristic scores from this app's model (selected tactical profile), not in-game values.
+        Heuristic scores from this app's model (selected tactical profile and scoring mode), not
+        in-game values.
       </p>
       <ul className="bars" aria-label="Positional scores">
         {scores.map((s) => (
@@ -179,6 +181,12 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
           </li>
         ))}
       </ul>
+      {card.bestScore?.breakdown && (
+        <>
+          <h4 className="detail-h small">How the {card.bestScore.position} score is built</h4>
+          <ScoreBreakdown b={card.bestScore.breakdown} />
+        </>
+      )}
 
       <h3 className="detail-h">PlayStyles and Roles</h3>
       <Codes title="PlayStyles" codes={card.playStyles} />

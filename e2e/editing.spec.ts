@@ -23,14 +23,30 @@ async function openSlot(page: Page, position: string) {
 
 const labels = (page: Page) => page.locator(".lineup .labels");
 
+/**
+ * Generates an XI that these tests then require to be proven optimal.
+ *
+ * Optimality is a wall-clock outcome: the search is proven only if it finishes
+ * inside its budget. The synthetic 60-card club needs about 1.8 s of solver
+ * time when the machine is idle, which is 61% of the 3 s "Quick" budget, so any
+ * slowdown of about 1.65× or more (other processes, CPU throttling) turns
+ * "optimal" into "feasible" and the label assertions fail. Reproduced with 24
+ * busy-loop processes on a 12-core machine. The search stops as soon as
+ * optimality is proven, so the "Thorough" budget (30 s) costs nothing when the
+ * machine is fast and gives a 16× margin when it is not.
+ */
+async function generateProvenXi(page: Page): Promise<void> {
+  await page.getByRole("radio", { name: /Thorough/ }).click();
+  await page.getByRole("button", { name: "Generate XI" }).click();
+  // Wait for this job, not for the previous test's result (the page reopens it).
+  await expect(page.getByText("Optimization finished.")).toBeVisible({ timeout: 45_000 });
+  await expect(labels(page).getByText("Optimal under the model")).toBeVisible();
+}
+
 test("edit the XI from the pitch, with honest labels, undo and restore", async ({ page }) => {
   await importClub(page, SMALL_CLUB, 60);
   await page.goto("/#/optimizer");
-  await page.getByRole("button", { name: "Generate XI" }).click();
-  await expect(page.getByRole("heading", { name: "Recommended XI" })).toBeVisible({
-    timeout: 30_000,
-  });
-  await expect(labels(page).getByText("Optimal under the model")).toBeVisible();
+  await generateProvenXi(page);
 
   // Browse replacements, preview, apply.
   let dialog = await openSlot(page, "ST");
@@ -186,8 +202,7 @@ test("changing locks or exclusions flags the lineup as out of date with current 
 }) => {
   await page.goto("/#/optimizer");
   await page.getByRole("button", { name: "Best balanced XI" }).click();
-  await page.getByRole("button", { name: "Generate XI" }).click();
-  await expect(labels(page).getByText("Optimal under the model")).toBeVisible({ timeout: 30_000 });
+  await generateProvenXi(page);
   const banner = page.getByText("This lineup no longer matches your current settings");
   await expect(banner).toHaveCount(0);
 

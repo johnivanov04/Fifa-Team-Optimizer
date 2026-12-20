@@ -23,6 +23,8 @@ function sideOf(s: SavedSquadDto): CompareSide {
     profileName: s.profile.name,
     objective: s.settings.objective,
     chemistryWeight: s.settings.chemistryWeight,
+    scoringMode: s.scoringMode,
+    scoringReferenceId: s.lineup.scoringReferenceId,
   };
 }
 

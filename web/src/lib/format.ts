@@ -106,6 +106,12 @@ export const OBJECTIVE_LABEL = {
   "chemistry-first": "Maximum chemistry",
 } as const;
 
+export const SCORING_MODE_LABEL = {
+  baseline: "Baseline",
+  "enhanced-conservative": "Enhanced conservative",
+  "enhanced-experimental": "Enhanced experimental",
+} as const;
+
 export const TRADEABILITY_LABEL = {
   tradeable: "Tradeable",
   untradeable: "Untradeable",

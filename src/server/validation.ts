@@ -2,6 +2,7 @@
  * Runtime validation of every request body. Unknown keys are rejected.
  */
 import { z } from "zod";
+import { SCORING_MODES } from "../scoring/types.js";
 import { ClassificationSchema, MAX_BUDGET_MS, MIN_BUDGET_MS } from "./state.js";
 
 const itemId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -36,6 +37,7 @@ export const OptimizeRequestSchema = z.strictObject({
   timeLimitMs: z.number().int().min(MIN_BUDGET_MS).max(MAX_BUDGET_MS),
   strictChemistry: z.boolean(),
   purpose: z.enum(["main", "comparison"]).default("main"),
+  scoringMode: z.enum(SCORING_MODES).default("baseline"),
 });
 
 const slots = z.array(z.strictObject({ slotId, itemId })).length(11);
@@ -48,6 +50,7 @@ export const LineupRequestSchema = z.strictObject({
   profileId,
   objective: ObjectiveSchema,
   chemistryWeight: z.number().min(0).max(100),
+  scoringMode: z.enum(SCORING_MODES).default("baseline"),
 });
 
 export const InspectRequestSchema = LineupRequestSchema.extend({

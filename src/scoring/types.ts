@@ -96,6 +96,11 @@ export interface ScoringProfile {
   readonly name: string;
   readonly description: string;
   readonly positions: Readonly<Record<ScoringPosition, PositionScoringProfile>>;
+  /**
+   * Frozen centring reference for the enhanced detailed adjustment (see
+   * faceModel.ts). Absent: no centring (raw adjustment).
+   */
+  readonly detailedReference?: DetailedReference;
   readonly bonuses: {
     /** Cap on total PlayStyle points. */
     readonly playStyleCap: number;
@@ -108,17 +113,53 @@ export interface ScoringProfile {
     readonly heightPer10cm: number;
     readonly heightReferenceCm: number;
     readonly heightCap: number;
+    /**
+     * Blend α (0-1) of the position-specific sub-attribute mix into each face
+     * category in enhanced scoring (0 = EA's own mix, i.e. the baseline).
+     */
+    readonly detailedBlend: number;
   };
   readonly assumptions: readonly ScoringAssumption[];
 }
 
 // --- input ---------------------------------------------------------------------
 
-/** A numeric code with its verified label, or null when unresolved. */
+/**
+ * Mean within-category mix gap per position and face category over a frozen
+ * reference population: gap_c = mean over cards of Σ_k (t_ck − a_ck) · d_k.
+ * The centring offset for any face weights w, role and blend α is then
+ * Σ_c w_c · α · gap_c, so one table serves every profile, role and blend.
+ */
+export interface DetailedReference {
+  /** Identifies the reference (recorded with every enhanced result). */
+  readonly id: string;
+  readonly gaps: Readonly<
+    Partial<Record<ScoringPosition, Readonly<Partial<Record<OutfieldFace, number>>>>>
+  >;
+}
+
+/** A numeric code with its label, or null when unresolved. */
 export interface CodeRef {
   readonly code: number;
   readonly label: string | null;
+  /**
+   * How the label is known: a verified code mapping (the default), or an
+   * inferred one admitted only by the enhanced-experimental mode.
+   */
+  readonly evidence?: "verified" | "inferred";
 }
+
+/**
+ * Scoring modes. "baseline" ranks by face attributes only (the default);
+ * the enhanced modes rank by the enriched score of a card built with
+ * `toScoringCard(owned, enriched, { mode })`.
+ */
+export const SCORING_MODES = [
+  "baseline",
+  "enhanced-conservative",
+  "enhanced-experimental",
+] as const;
+export type ScoringMode = (typeof SCORING_MODES)[number];
 
 /** The card view the scoring engine needs. */
 export interface ScoringCard {
@@ -134,6 +175,8 @@ export interface ScoringCard {
   readonly skillMoves: number | null;
   readonly weakFoot: number | null;
   readonly heightCm: number | null;
+  /** Why a component's input was withheld by the scoring mode (shown instead of "no data"). */
+  readonly exclusions?: Readonly<Partial<Record<ComponentId, string>>>;
 }
 
 // --- output --------------------------------------------------------------------
@@ -157,6 +200,10 @@ export interface ScoreTerm {
   readonly value: number;
   /** weight × value (or the bonus points for non-attribute terms). */
   readonly contribution: number;
+  /** For mapped-code terms (PlayStyles): the evidence behind the label. */
+  readonly evidence?: "verified" | "inferred";
+  /** For PlayStyle terms: whether the code is a PlayStyle+. */
+  readonly plus?: boolean;
 }
 
 export interface ScoreComponent {
@@ -164,8 +211,12 @@ export interface ScoreComponent {
   readonly status: ComponentStatus;
   /** Points this component adds to the enriched score (0 when not evaluated). */
   readonly points: number;
-  /** Whether verified data was used. */
-  readonly basis: "verified" | "none";
+  /**
+   * Which evidence the points rest on: verified data; provider values that pass
+   * a consistency check against the owned card (not individually verified);
+   * inferred mappings; or nothing.
+   */
+  readonly basis: "verified" | "consistency-checked" | "inferred" | "none";
   readonly detail: string;
   readonly terms: readonly ScoreTerm[];
   /** Upper bound on extra points if unresolved data turned out favourable. */

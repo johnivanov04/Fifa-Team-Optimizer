@@ -36,7 +36,9 @@ const OPT: OptimizeRequestDto = {
   positionLocks: [],
   manager: null,
   count: 2,
-  timeLimitMs: 5_000,
+  // Two lineups are asserted. Finding both within a short budget depends on
+  // CPU speed (reproduced under load); the search ends as soon as both are found.
+  timeLimitMs: 30_000,
   strictChemistry: false,
 };
 

@@ -8,6 +8,8 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
+import { ScoringReferenceSchema, type ScoringReference } from "../enrichment/scoringReference.js";
+import type { ScoringMode } from "../scoring/types.js";
 import type {
   DeclaredClassification,
   EditStepDto,
@@ -97,6 +99,13 @@ export interface StoredResult {
   readonly steps: Readonly<Record<string, readonly EditStepDto[]>>;
   /** Declarations in force when the run was submitted (absent in records before 6B audit). */
   readonly classifications?: Readonly<Record<string, DeclaredClassification>>;
+  /** Scoring mode and reference (absent in records before Phase 4B-B: baseline). */
+  readonly scoring?: { readonly mode: ScoringMode; readonly referenceId: string | null };
+}
+
+const REFERENCE_ID = /^ref-[0-9A-Za-z-]{1,70}$/;
+export function isValidReferenceId(id: string): boolean {
+  return REFERENCE_ID.test(id);
 }
 
 const RESULT_ID = /^[0-9a-f]{16}$/;
@@ -111,11 +120,45 @@ export class AppState {
   readonly #dir: string;
   readonly #squadsDir: string;
   readonly #resultsDir: string;
+  readonly #referencesDir: string;
 
   constructor(dataDir: string) {
     this.#dir = join(dataDir, "app");
     this.#squadsDir = join(this.#dir, "squads");
     this.#resultsDir = join(this.#dir, "results");
+    this.#referencesDir = join(this.#dir, "scoring-references");
+  }
+
+  /**
+   * Frozen scoring references. A reference is never rewritten once saved, so
+   * every result that names it is re-evaluated exactly as it was generated.
+   */
+  async getReference(id: string): Promise<ScoringReference | null> {
+    if (!isValidReferenceId(id)) return null;
+    const data = await this.#readJson(join(this.#referencesDir, `${id}.json`));
+    const r = ScoringReferenceSchema.safeParse(data);
+    return r.success && r.data.id === id ? r.data : null;
+  }
+
+  async saveReference(ref: ScoringReference): Promise<void> {
+    if (!isValidReferenceId(ref.id)) throw new Error("Invalid reference id.");
+    if (await this.getReference(ref.id)) return; // frozen: never overwritten
+    await this.#writeJson(join(this.#referencesDir, `${ref.id}.json`), ref);
+  }
+
+  /** The reference new enhanced scoring uses: the active one named in active.json. */
+  async activeReference(): Promise<ScoringReference | null> {
+    const data = await this.#readJson(join(this.#referencesDir, "active.json"));
+    const id =
+      typeof data === "object" && data !== null && "id" in data && typeof data.id === "string"
+        ? data.id
+        : null;
+    return id === null ? null : this.getReference(id);
+  }
+
+  async setActiveReference(id: string): Promise<void> {
+    if (!(await this.getReference(id))) throw new Error("Unknown reference.");
+    await this.#writeJson(join(this.#referencesDir, "active.json"), { id });
   }
 
   // --- persisted optimization results -----------------------------------------------

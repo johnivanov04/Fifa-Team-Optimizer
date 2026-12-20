@@ -16,6 +16,7 @@ import {
   signed,
 } from "../lib/format.js";
 import { useStore } from "../store.js";
+import { ScoreBreakdown } from "./ScoreBreakdown.js";
 import { settingsConflicts } from "../lib/conflicts.js";
 import type {
   AlternativeDto,
@@ -257,17 +258,23 @@ export function LineupView({
   /** Offered when the lineup no longer matches the current settings. */
   onRerun?: () => void;
 }) {
-  const { prefs } = useStore();
+  const { prefs, settings } = useStore();
   const [slotId, setSlotId] = useState<string | null>(null);
   const conflicts = useMemo(
     () =>
       prefs
-        ? settingsConflicts(lineup, prefs, source.classifications, (id) => {
-            const c = source.cards[String(id)];
-            return c ? displayName(c) : `Card ${String(id)}`;
-          })
+        ? settingsConflicts(
+            lineup,
+            prefs,
+            source.classifications,
+            (id) => {
+              const c = source.cards[String(id)];
+              return c ? displayName(c) : `Card ${String(id)}`;
+            },
+            settings.scoringMode,
+          )
         : [],
-    [prefs, lineup, source],
+    [prefs, lineup, source, settings.scoringMode],
   );
   const lockedSlots = useMemo(
     () =>
@@ -447,6 +454,7 @@ function SlotPanel({
           slots: lineup.slots.map((s) => ({ slotId: s.slotId, itemId: s.itemId })),
           manager: lineup.manager,
           profileId: lineup.profileId,
+          scoringMode: lineup.scoringMode,
           objective: source.settings.objective,
           chemistryWeight: source.settings.chemistryWeight,
           slotId,
@@ -637,9 +645,10 @@ function PlayerTab({
       </p>
 
       <h3 className="detail-h">Positional score explanation</h3>
+      {data.breakdown && <ScoreBreakdown b={data.breakdown} />}
       <p className="muted small">{data.score.explanation.summary}</p>
       <table className="table table-compact">
-        <caption className="sr-only">Score terms</caption>
+        <caption className="sr-only">Baseline score terms (face attributes)</caption>
         <thead>
           <tr>
             <th scope="col">Term</th>

@@ -81,7 +81,7 @@ function solved(players: readonly OwnedPlayer[]) {
 
 const PLAYERS = club();
 const SOLVED = solved(PLAYERS);
-const ORIGINAL = displayFromSolver(SOLVED);
+const ORIGINAL = displayFromSolver(SOLVED, { mode: "baseline", referenceId: null });
 const SLOTS = slotsOf(ORIGINAL);
 const byId = new Map(PLAYERS.map((p) => [p.itemId, p]));
 const inXi = new Set(SLOTS.map((s) => s.itemId));

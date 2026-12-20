@@ -13,9 +13,14 @@ architecture, roadmap and decisions.
 - A chemistry engine with formations, lineup validation and explanations
   (Phase 3), checked in-game for the V1 configurations. See
   [docs/chemistry-rules.md](docs/chemistry-rules.md).
-- Heuristic positional scoring with tactical profiles (Phase 4). The scores
-  are **not** measured gameplay performance. See
-  [docs/meta-scoring.md](docs/meta-scoring.md).
+- Heuristic positional scoring with tactical profiles (Phase 4), plus
+  opt-in enhanced scoring modes in the CLI and the web app (Phases 4B and
+  4B-B): a conservative mode using consistency-checked detailed attributes,
+  and an experimental mode that also uses strongly supported, clearly
+  labelled inferred PlayStyles. Both use a frozen scoring reference, and the
+  web app compares the three modes in a cross-evaluation matrix. Baseline
+  stays the default. The scores are **not** measured gameplay performance.
+  See [docs/meta-scoring.md](docs/meta-scoring.md).
 - Exact lineup optimization (HiGHS MIP with a branch-and-bound fallback)
   (Phase 5). See [docs/lineup-optimization.md](docs/lineup-optimization.md).
 - **A local web app** (Phases 6 and 6B): overview, club browser, lineup

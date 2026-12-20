@@ -24,6 +24,7 @@ import type {
   ResultSummaryDto,
   SnapshotsDto,
   StatusDto,
+  ScoringMode,
 } from "./types.js";
 
 export type { OptimizerSettings, SearchMode } from "./lib/settings.js";
@@ -100,11 +101,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setNotices((n) => n.filter((x) => x.id !== id));
   }, []);
 
-  const loadClub = useCallback(async (snap: string | null, profile: string) => {
+  const scoringMode = settings.scoringMode;
+  const loadClub = useCallback(async (snap: string | null, profile: string, mode: ScoringMode) => {
     const req = ++clubRequest.current;
     setClubLoading(true);
     try {
-      const c = await api.club(snap, profile);
+      const c = await api.club(snap, profile, mode);
       if (req === clubRequest.current) {
         setClub(c);
         setClubError(null);
@@ -129,13 +131,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setSnapshots(sn);
     setPrefs(pr);
     // Only ask for the club once one exists (no expected 404 on first run).
-    if (st.hasClub) await loadClub(snapshotId, clubProfileId);
+    if (st.hasClub) await loadClub(snapshotId, clubProfileId, scoringMode);
     else {
       setClub(null);
       setClubError(null);
     }
     await refreshResults();
-  }, [loadClub, snapshotId, clubProfileId, refreshResults]);
+  }, [loadClub, snapshotId, clubProfileId, scoringMode, refreshResults]);
 
   useEffect(() => {
     void api.meta().then(setMeta, (err: unknown) => {
@@ -161,9 +163,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const current = prefs ?? (await api.preferences());
       const saved = await api.savePreferences(fn(current));
       setPrefs(saved);
-      if (status?.hasClub !== false) await loadClub(snapshotId, clubProfileId);
+      if (status?.hasClub !== false) await loadClub(snapshotId, clubProfileId, scoringMode);
     },
-    [prefs, loadClub, snapshotId, clubProfileId, status],
+    [prefs, loadClub, snapshotId, clubProfileId, scoringMode, status],
   );
 
   const setSettings = useCallback((fn: (s: OptimizerSettings) => OptimizerSettings) => {

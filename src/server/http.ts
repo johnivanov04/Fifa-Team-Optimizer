@@ -108,7 +108,13 @@ function routes(app: App): Route[] {
     r("GET", "/api/meta", () => Promise.resolve(json(app.meta()))),
     r("GET", "/api/snapshots", async () => json(await app.snapshots())),
     r("GET", "/api/club", async ({ query }) =>
-      json(await app.club(query.get("snapshot"), query.get("profile") ?? "balanced")),
+      json(
+        await app.club(
+          query.get("snapshot"),
+          query.get("profile") ?? "balanced",
+          query.get("mode"),
+        ),
+      ),
     ),
     r(
       "POST",

@@ -12,7 +12,14 @@ import type { CodeResolution } from "../metadata/codes.js";
 import { LocalMetadataProvider } from "../metadata/providers.js";
 import { scorePlayer } from "../scoring/engine.js";
 import { toScoringCard } from "../scoring/input.js";
-import { SCORING_POSITIONS, type ScoringPosition, type ScoringProfile } from "../scoring/types.js";
+import {
+  SCORING_POSITIONS,
+  type ScoringCard,
+  type ScoringMode,
+  type ScoringPosition,
+  type ScoringProfile,
+} from "../scoring/types.js";
+import { scoreBreakdown } from "./scoreBreakdown.js";
 import { isCompleteSnapshot, type ClubSnapshot, type SnapshotMeta } from "../snapshots/snapshot.js";
 import type {
   AffiliationDto,
@@ -110,8 +117,13 @@ function faceOf(p: OwnedPlayer): { label: string; value: number }[] {
 }
 
 export interface CardContext {
+  /** The profile, with the scoring reference attached for enhanced modes. */
   readonly profile: ScoringProfile;
   readonly prefs: PreferencesDto;
+  /** Default baseline. */
+  readonly mode?: ScoringMode;
+  /** Inferred PlayStyle labels (enhanced-experimental only). */
+  readonly inferredPlayStyles?: ReadonlyMap<number, string>;
   /** For source and freshness of reference records; omitted means unknown. */
   readonly catalog?: MetadataCatalog;
 }
@@ -212,15 +224,27 @@ export function metadataDto(
   };
 }
 
-export function toCardDto(p: OwnedPlayer, e: EnrichedPlayer, ctx: CardContext): ClubCardDto {
-  const scoring = toScoringCard(p, e);
+export function toCardDto(
+  p: OwnedPlayer,
+  e: EnrichedPlayer,
+  ctx: CardContext,
+  scoringCard?: ScoringCard,
+): ClubCardDto {
+  const mode = ctx.mode ?? "baseline";
+  const scoring =
+    scoringCard ??
+    toScoringCard(p, e, {
+      mode,
+      ...(ctx.inferredPlayStyles ? { inferredPlayStyles: ctx.inferredPlayStyles } : {}),
+    });
   const scores = p.positions.eligible
     .filter((pos) => SCORING.has(pos))
     .flatMap((pos) => {
       const s = scorePlayer(scoring, pos as ScoringPosition, ctx.profile);
-      return s.baselineScore === null
+      const breakdown = scoreBreakdown(s, mode);
+      return breakdown === null
         ? []
-        : [{ position: pos, score: s.baselineScore, coverage: s.coverage.ratio }];
+        : [{ position: pos, score: breakdown.final, coverage: s.coverage.ratio, breakdown }];
     });
   const best = [...scores].sort((a, b) => b.score - a.score)[0] ?? null;
   const keyAttributes = best
@@ -269,8 +293,10 @@ export function toCardDto(p: OwnedPlayer, e: EnrichedPlayer, ctx: CardContext): 
     skillMovesCode: p.skillMovesCode,
     weakFootCode: p.weakFootCode,
     classification,
-    scores: scores.map(({ position, score }) => ({ position, score })),
-    bestScore: best ? { position: best.position, score: best.score } : null,
+    scores: scores.map(({ position, score, breakdown }) => ({ position, score, breakdown })),
+    bestScore: best
+      ? { position: best.position, score: best.score, breakdown: best.breakdown }
+      : null,
     coverage: best?.coverage ?? 0,
     locked: ctx.prefs.locked.includes(p.itemId),
     excluded: ctx.prefs.excluded.includes(p.itemId),
@@ -280,18 +306,30 @@ export function toCardDto(p: OwnedPlayer, e: EnrichedPlayer, ctx: CardContext): 
   };
 }
 
+/**
+ * Club cards in one scoring mode. The scoring cards returned are the very
+ * ones the cards were scored with, so lineup evaluation and the optimizer
+ * (which receive them) can never disagree with the club view.
+ */
 export function buildCards(
   snapshot: ClubSnapshot,
   catalog: MetadataCatalog,
   ctx: CardContext,
-): { cards: ClubCardDto[]; enriched: EnrichedPlayer[] } {
+): { cards: ClubCardDto[]; enriched: EnrichedPlayer[]; scoringCards: Map<number, ScoringCard> } {
   const enriched = snapshot.players.map((p) => enrichPlayer(p, catalog));
+  const mode = ctx.mode ?? "baseline";
+  const scoringCards = new Map<number, ScoringCard>();
   const cards = snapshot.players.map((p, i) => {
     const e = enriched[i];
     if (!e) throw new Error("Internal error: enrichment length mismatch.");
-    return toCardDto(p, e, { ...ctx, catalog });
+    const sc = toScoringCard(p, mode === "baseline" ? null : e, {
+      mode,
+      ...(ctx.inferredPlayStyles ? { inferredPlayStyles: ctx.inferredPlayStyles } : {}),
+    });
+    scoringCards.set(p.itemId, sc);
+    return toCardDto(p, e, { ...ctx, catalog }, sc);
   });
-  return { cards, enriched };
+  return { cards, enriched, scoringCards };
 }
 
 function countBy<K>(xs: readonly K[]): Map<K, number> {

@@ -313,15 +313,20 @@ describe("detailed attributes", () => {
     expect(s.enrichedScore).toBe(s.baselineScore);
   });
 
-  it("replaces (does not add to) the face score when complete", () => {
+  it("never replaces the face score with detailed attributes that contradict it", () => {
+    // Face 90 everywhere but detailed attributes all 70: they do not reproduce the
+    // card's own face attributes, so they are ignored (no penalty, no double count).
     const s = scorePlayer(
       sc({ face: [90, 90, 90, 90, 90, 90], detailed: allSeventy }),
       "ST",
       BALANCED,
     );
-    close(s.baselineScore, 90); // comparable baseline unchanged
-    close(s.enrichedScore, 70); // detailed only: all 70
-    expect(s.components.find((c) => c.id === "detailed-attributes")?.status).toBe("evaluated");
+    close(s.baselineScore, 90);
+    close(s.enrichedScore, 90);
+    expect(s.components.find((c) => c.id === "detailed-attributes")).toMatchObject({
+      status: "unavailable",
+      points: 0,
+    });
   });
 
   it("falls back to face attributes when detailed data is incomplete", () => {
@@ -330,7 +335,7 @@ describe("detailed attributes", () => {
     const s = scorePlayer(sc({ detailed: partial }), "ST", BALANCED);
     close(s.enrichedScore, 80);
     expect(s.components.find((c) => c.id === "detailed-attributes")?.detail).toMatch(
-      /missing finishing/,
+      /missing .*finishing/,
     );
   });
 });
@@ -568,7 +573,8 @@ describe("input adapter and independence", () => {
   it("scoring modules import no providers, metadata loaders, enrichment or chemistry engine", async () => {
     const dir = join(import.meta.dirname, "..", "src", "scoring");
     const allowed: Record<string, RegExp> = {
-      "engine.ts": /^\.\/(profiles|types)\.js$/,
+      "engine.ts": /^\.\/(profiles|types|faceModel)\.js$/,
+      "faceModel.ts": /^(\.\/(profiles|types)\.js|\.\.\/(domain\/player|metadata\/model)\.js)$/,
       "profiles.ts": /^(\.\/types\.js|\.\.\/metadata\/model\.js)$/,
       "types.ts": /^\.\.\/(domain\/player|metadata\/model)\.js$/,
       "lineup.ts": /^(\.\/(engine|types)\.js|\.\.\/chemistry\/types\.js)$/,

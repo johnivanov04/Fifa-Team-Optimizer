@@ -42,8 +42,12 @@ export type ObjectiveMode =
 /** "exclude": no loan cards (default). "active": loans with matches or time left. */
 export type OptimizerLoanPolicy = "exclude" | "active";
 
-/** Positional score source: the Phase 4 face-attribute baseline, or overall rating. */
-export type ScoreSource = "baseline" | "rating";
+/**
+ * Positional score source: the Phase 4 face-attribute baseline (default), overall
+ * rating, or the enriched score of cards built for an enhanced scoring mode
+ * (the cards' `scoring` view decides which evidence it uses).
+ */
+export type ScoreSource = "baseline" | "rating" | "enhanced-conservative" | "enhanced-experimental";
 
 export interface OptimizeRequest {
   readonly cards: readonly OptimizerCard[];

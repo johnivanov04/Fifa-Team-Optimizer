@@ -91,6 +91,7 @@ export function toRequest(
     timeLimitMs: budgetFor(s, prefs.budgets),
     strictChemistry: s.strictChemistry,
     purpose: options.purpose ?? "main",
+    scoringMode: s.scoringMode,
   };
 }
 

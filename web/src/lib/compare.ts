@@ -1,9 +1,11 @@
 /**
  * Comparing two lineups (pure; unit tested). Positional scores and objectives
- * are compared only when both lineups were scored by the same model and
- * objective; chemistry, ratings and players are always comparable.
+ * are compared only when both lineups were scored by the same model (profile,
+ * scoring mode and scoring reference) and objective; chemistry, ratings and
+ * players are always comparable.
  */
-import type { DisplayLineupDto, ObjectiveMode } from "../types.js";
+import type { DisplayLineupDto, ObjectiveMode, ScoringMode } from "../types.js";
+import { SCORING_MODE_LABEL } from "./format.js";
 
 export interface CompareSide {
   readonly label: string;
@@ -13,6 +15,9 @@ export interface CompareSide {
   readonly profileName: string;
   readonly objective: ObjectiveMode;
   readonly chemistryWeight: number;
+  readonly scoringMode: ScoringMode;
+  /** The frozen reference behind an enhanced mode (null for baseline). */
+  readonly scoringReferenceId: string | null;
 }
 
 export interface SlotDiff {
@@ -61,7 +66,9 @@ export function compareLineups(A: CompareSide, B: CompareSide): LineupComparison
   const aIds = new Set(a.slots.map((s) => s.itemId));
   const bIds = new Set(b.slots.map((s) => s.itemId));
   const sameFormation = a.formation.id === b.formation.id;
-  const scoresComparable = A.profileId === B.profileId && A.profileVersion === B.profileVersion;
+  const sameMode = A.scoringMode === B.scoringMode && A.scoringReferenceId === B.scoringReferenceId;
+  const scoresComparable =
+    sameMode && A.profileId === B.profileId && A.profileVersion === B.profileVersion;
   const objectivesComparable =
     scoresComparable &&
     A.objective === B.objective &&
@@ -95,7 +102,13 @@ export function compareLineups(A: CompareSide, B: CompareSide): LineupComparison
   const avgRatingDelta = avg(b.slots.map((s) => s.rating)) - avg(a.slots.map((s) => s.rating));
 
   let tradeoff: string;
-  if (scoreDelta === null) {
+  if (scoreDelta === null && !sameMode) {
+    tradeoff =
+      `These lineups were scored in different scoring modes (${SCORING_MODE_LABEL[A.scoringMode]} vs ${SCORING_MODE_LABEL[B.scoringMode]}` +
+      (A.scoringMode === B.scoringMode ? ", with different scoring references" : "") +
+      `), so their positional scores are on different scales and are not compared. ` +
+      `${B.label} has ${fmt(chemistryDelta, 0)} chemistry and ${fmt(avgRatingDelta, 1)} average OVR relative to ${A.label}.`;
+  } else if (scoreDelta === null) {
     tradeoff =
       `These lineups use different tactical profiles (${A.profileName} vs ${B.profileName}), so their positional scores are on different scales and are not compared. ` +
       `${B.label} has ${fmt(chemistryDelta, 0)} chemistry and ${fmt(avgRatingDelta, 1)} average OVR relative to ${A.label}.`;

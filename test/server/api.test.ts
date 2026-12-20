@@ -209,7 +209,10 @@ describe("preferences", () => {
 describe("optimization through the API", () => {
   let job: JobDto;
   beforeAll(async () => {
-    job = await runJob(optimizeBody());
+    // Two lineups are asserted below. Whether both are found within the
+    // default 3 s budget depends on CPU speed (reproduced under load), so this
+    // run gets a budget the search will not reach; it ends as soon as both are found.
+    job = await runJob(optimizeBody({ timeLimitMs: 30_000 }));
   }, 60_000);
 
   it("runs in the worker and returns a typed result view", () => {

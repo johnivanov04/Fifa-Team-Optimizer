@@ -113,6 +113,8 @@ function lineup(
   const chemistry = slots.reduce((n, s) => n + s.chemistry, 0);
   const mean = slots.reduce((n, s) => n + s.positionalScore, 0) / 11;
   return {
+    scoringMode: "baseline",
+    scoringReferenceId: null,
     rank: 1,
     origin: "solver",
     optimality: "optimal",
@@ -146,6 +148,8 @@ const side = (
   profileName: "Balanced",
   objective: "balanced",
   chemistryWeight: 5,
+  scoringMode: "baseline",
+  scoringReferenceId: null,
   ...over,
 });
 

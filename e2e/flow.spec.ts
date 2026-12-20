@@ -28,12 +28,15 @@ test("load club, configure, generate, inspect, save and reopen", async ({ page, 
   await expect(page.getByRole("radio", { name: /Quick/ })).toHaveAttribute("aria-checked", "true");
   await page.getByText("Advanced", { exact: true }).click();
   await page.getByLabel("Number of lineups").fill("2");
+  // Two lineups are asserted below, so give the search enough time to find
+  // both on a slow machine: within the 3 s Quick budget that depends on CPU speed.
+  await page.getByRole("radio", { name: /Thorough/ }).click();
 
-  // Generate XI
+  // Generate XI. Wait for THIS job: the page reopens the previous result, so
+  // its "Recommended XI" heading can already be on screen.
   await page.getByRole("button", { name: "Generate XI" }).click();
-  await expect(page.getByRole("heading", { name: "Recommended XI" })).toBeVisible({
-    timeout: 30_000,
-  });
+  await expect(page.getByText("Optimization finished.")).toBeVisible({ timeout: 45_000 });
+  await expect(page.getByRole("heading", { name: "Recommended XI" })).toBeVisible();
   await expect(page.locator(".pitch .mini")).toHaveCount(11);
   await expect(page.getByRole("tab")).toHaveCount(2);
   await expect(page.getByText("Provisional chemistry").first()).toBeVisible();

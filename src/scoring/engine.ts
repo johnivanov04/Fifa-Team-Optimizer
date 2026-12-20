@@ -2,17 +2,21 @@
  * Pure, deterministic positional scoring.
  *
  *   baselineScore = Σ faceWeight(position, role) × faceAttribute          (0-100)
- *   enrichedScore = attributeScore + playStyles + roles + skillMoves
- *                   + weakFoot + physical, clamped to 0-100
+ *   enrichedScore = baselineScore + detailedAdjustment + playStyles + roles
+ *                   + skillMoves + weakFoot + physical, clamped to 0-100
  *
- * attributeScore uses verified detailed attributes when every weighted one is
- * present, otherwise the face score (never both, to avoid double counting).
- * Bonuses apply only to verified data. Unknown data adds nothing and is
- * reported as unavailable, never as absence. Rankings use the baseline by
- * default because it is comparable across cards with different metadata.
+ * detailedAdjustment (faceModel.ts) re-mixes sub-attributes inside each face
+ * category; it is applied only when the card's detailed attributes reproduce
+ * its own face attributes, so face and detailed values are never counted
+ * twice. Bonuses use only the data the card view admits (verified, or for the
+ * enhanced-experimental mode, strongly supported inferred PlayStyle labels,
+ * which stay marked "inferred"). Unknown data adds nothing and is reported as
+ * unavailable, never as absence. Rankings use the baseline by default because
+ * it is comparable across cards with different metadata.
  */
 import { validateScoringProfile } from "./profiles.js";
 import { adjustProfile, normalize, scale } from "./profiles.js";
+import { detailedAdjustment, faceConsistency, referenceOffset } from "./faceModel.js";
 import type {
   CodeRef,
   ComponentId,
@@ -24,6 +28,7 @@ import type {
   ScoreCoverage,
   ScoreTerm,
   ScoringCard,
+  ScoringMode,
   ScoringPosition,
   ScoringProfile,
 } from "./types.js";
@@ -40,6 +45,11 @@ function assertValid(profile: ScoringProfile): void {
   if (problems.length > 0)
     throw new RangeError(`Invalid scoring profile ${profile.id}: ${problems.join("; ")}`);
   validated.add(profile);
+}
+
+/** The positional score a scoring mode ranks by: baseline, or the enriched score. */
+export function modeScore(score: PlayerScore, mode: ScoringMode): number | null {
+  return mode === "baseline" ? score.baselineScore : score.enrichedScore;
 }
 
 export function roleWeights(
@@ -109,6 +119,7 @@ function playStyles(
     ...card.playStyles.plus.map((ref) => ({ ref, plus: true })),
   ];
   const unresolved = all.filter((x) => x.ref.label === null);
+  const inferredUsed = all.some((x) => x.ref.label !== null && x.ref.evidence === "inferred");
   const terms: ScoreTerm[] = [];
   for (const { ref, plus } of all) {
     if (ref.label === null) continue;
@@ -116,10 +127,12 @@ function playStyles(
     const pts = plus ? base * mult : base;
     if (pts > 0)
       terms.push({
-        key: `${ref.label}${plus ? "+" : ""}`,
+        key: `${ref.label}${plus ? "+" : ""}${ref.evidence === "inferred" ? " (inferred)" : ""}`,
         weight: 1,
         value: pts,
         contribution: pts,
+        evidence: ref.evidence ?? "verified",
+        plus,
       });
   }
   const raw = sum(terms);
@@ -138,19 +151,30 @@ function playStyles(
       "playstyles",
       "unavailable",
       0,
-      `${String(all.length)} PlayStyle code(s), none with a verified mapping.`,
+      card.exclusions?.playstyles ??
+        `${String(all.length)} PlayStyle code(s), none with a verified mapping.`,
       {
         potentialPoints: potential,
       },
     );
   }
   const status = unresolved.length > 0 ? "partial" : "evaluated";
+  const inferredCount = all.filter(
+    (x) => x.ref.label !== null && x.ref.evidence === "inferred",
+  ).length;
   return component(
     "playstyles",
     status,
     points,
-    `${String(all.length - unresolved.length)} of ${String(all.length)} PlayStyle code(s) resolved.`,
-    { terms, potentialPoints: potential },
+    `${String(all.length - unresolved.length)} of ${String(all.length)} PlayStyle code(s) resolved` +
+      (inferredCount > 0 ? ` (${String(inferredCount)} through inferred mappings).` : ".") +
+      (terms.length > 0
+        ? ` Points: ${terms.map((t) => `${t.key} ${String(t.contribution)}`).join(", ")}` +
+          (points < terms.reduce((n, t) => n + t.contribution, 0)
+            ? ` (capped at ${String(points)}).`
+            : ".")
+        : ""),
+    { terms, potentialPoints: potential, basis: inferredUsed ? "inferred" : "verified" },
   );
 }
 
@@ -183,7 +207,7 @@ function roles(card: ScoringCard, roleName: string, profile: ScoringProfile): Sc
       "roles",
       "unavailable",
       0,
-      `${String(all.length)} role code(s), none with a verified mapping.`,
+      card.exclusions?.roles ?? `${String(all.length)} role code(s), none with a verified mapping.`,
       {
         potentialPoints: potential,
       },
@@ -205,11 +229,13 @@ function stars(
   value: number | null,
   considered: boolean,
   profile: ScoringProfile,
+  excluded?: string,
 ): ScoreComponent {
   const label = id === "skill-moves" ? "skill moves" : "weak foot";
   if (!considered)
     return component(id, "not-applicable", 0, `${label} not weighted at this position.`);
-  if (value === null) return component(id, "unavailable", 0, `No verified ${label} value.`);
+  if (value === null)
+    return component(id, "unavailable", 0, excluded ?? `No verified ${label} value.`);
   const pts = (value - 3) * profile.bonuses.perStarAboveThree;
   return component(id, "evaluated", pts, `${String(value)}★ ${label}.`, {
     terms: [{ key: `${label} ${String(value)}★`, weight: 1, value: pts, contribution: pts }],
@@ -219,7 +245,13 @@ function stars(
 function physical(card: ScoringCard, considered: boolean, profile: ScoringProfile): ScoreComponent {
   if (!considered)
     return component("physical", "not-applicable", 0, "Height not weighted at this position.");
-  if (card.heightCm === null) return component("physical", "unavailable", 0, "No verified height.");
+  if (card.heightCm === null)
+    return component(
+      "physical",
+      "unavailable",
+      0,
+      card.exclusions?.physical ?? "No verified height.",
+    );
   const b = profile.bonuses;
   const raw = ((card.heightCm - b.heightReferenceCm) / 10) * b.heightPer10cm;
   const pts = Math.max(-b.heightCap, Math.min(b.heightCap, raw));
@@ -276,49 +308,100 @@ export function scorePlayer(
     }),
   );
 
-  // Detailed attributes replace (never add to) the face score when complete.
-  let attributeTerms = faceTerms;
-  const detailedWeights = pos.detailedWeights;
-  const detailedTerms =
-    card.detailed && Object.keys(detailedWeights).length > 0
-      ? weightedTerms(detailedWeights, (k) => card.detailed?.[k as keyof typeof card.detailed])
-      : null;
-  if (detailedTerms) {
-    attributeTerms = detailedTerms;
-    components.push(
-      component(
-        "detailed-attributes",
-        "evaluated",
-        0,
-        "Verified detailed attributes replace the face score.",
-        {
-          terms: detailedTerms,
-        },
-      ),
-    );
-  } else {
-    const missing = card.detailed
-      ? Object.keys(detailedWeights).filter(
-          (k) => card.detailed?.[k as keyof typeof card.detailed] === undefined,
-        )
-      : [];
+  // Detailed attributes never replace or add to the face score: when they
+  // reproduce the card's own face attributes, they re-mix sub-attributes
+  // inside each face category (faceModel.ts). Otherwise the card is scored on
+  // its face attributes alone, with no penalty.
+  let detailedTerms: readonly ScoreTerm[] = [];
+  if (!card.detailed) {
     components.push(
       component(
         "detailed-attributes",
         "unavailable",
         0,
-        card.detailed
-          ? `Verified detailed attributes incomplete (missing ${missing.join(", ")}).`
-          : "No verified detailed attributes.",
+        card.exclusions?.["detailed-attributes"] ??
+          "No detailed attributes for this card; adjustment 0 (the reference average).",
       ),
     );
+  } else {
+    const check = faceConsistency(card.face, card.detailed);
+    if (!check.consistent) {
+      components.push(
+        component(
+          "detailed-attributes",
+          "unavailable",
+          0,
+          `${check.detail} Not used; adjustment 0 (the reference average).`,
+        ),
+      );
+    } else if (card.face.kind === "goalkeeper") {
+      components.push(
+        component(
+          "detailed-attributes",
+          "evaluated",
+          0,
+          "Goalkeeping face attributes are the detailed attributes; nothing to re-mix.",
+          { basis: "consistency-checked" },
+        ),
+      );
+    } else {
+      const adj = detailedAdjustment(
+        weights,
+        pos.detailedWeights,
+        card.detailed,
+        profile.bonuses.detailedBlend,
+      );
+      const ref = profile.detailedReference;
+      const offset = referenceOffset(weights, ref?.gaps[position], profile.bonuses.detailedBlend);
+      const terms =
+        offset === 0
+          ? adj.terms
+          : [
+              ...adj.terms,
+              {
+                key: `reference average at ${position} (${ref?.id ?? ""})`,
+                weight: -1,
+                value: offset,
+                contribution: -offset,
+              },
+            ];
+      detailedTerms = terms;
+      const points = adj.points - offset;
+      const signed = (x: number) => `${x >= 0 ? "+" : ""}${x.toFixed(2)}`;
+      components.push(
+        component(
+          "detailed-attributes",
+          "evaluated",
+          points,
+          `${check.detail} Position-specific sub-attribute mix (blend ${String(
+            profile.bonuses.detailedBlend,
+          )}): ${signed(adj.points)}` +
+            (offset === 0
+              ? "."
+              : `, ${signed(-offset)} reference-average centring = ${signed(points)}.`),
+          { terms, basis: "consistency-checked" },
+        ),
+      );
+    }
   }
 
   const bonusComponents = [
     playStyles(card, pos, profile),
     roles(card, roleName, profile),
-    stars("skill-moves", card.skillMoves, pos.considers.skillMoves, profile),
-    stars("weak-foot", card.weakFoot, pos.considers.weakFoot, profile),
+    stars(
+      "skill-moves",
+      card.skillMoves,
+      pos.considers.skillMoves,
+      profile,
+      card.exclusions?.["skill-moves"],
+    ),
+    stars(
+      "weak-foot",
+      card.weakFoot,
+      pos.considers.weakFoot,
+      profile,
+      card.exclusions?.["weak-foot"],
+    ),
     physical(card, pos.considers.height, profile),
     component(
       "chemistry-style",
@@ -332,7 +415,7 @@ export function scorePlayer(
   const bonusTerms: ScoreTerm[] = bonusComponents
     .filter((c) => c.points !== 0)
     .map((c) => ({ key: c.id, weight: 1, value: c.points, contribution: c.points }));
-  const enrichedTerms = [...attributeTerms, ...bonusTerms];
+  const enrichedTerms = [...faceTerms, ...detailedTerms, ...bonusTerms];
   const raw = sum(enrichedTerms);
   const enriched = Math.max(0, Math.min(100, raw));
 

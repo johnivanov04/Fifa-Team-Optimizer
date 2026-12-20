@@ -34,6 +34,8 @@ export * from "./metadata/catalog.js";
 export * from "./metadata/providers.js";
 export * from "./enrichment/enrich.js";
 export * from "./enrichment/report.js";
+export * from "./enrichment/playStyleInference.js";
+export * from "./scoring/faceModel.js";
 export * from "./chemistry/types.js";
 export * from "./chemistry/rules.js";
 export * from "./chemistry/formations.js";

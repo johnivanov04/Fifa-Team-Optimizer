@@ -424,6 +424,7 @@ export const BALANCED: ScoringProfile = {
     heightPer10cm: 0.5,
     heightReferenceCm: 182,
     heightCap: 1.5,
+    detailedBlend: 0.5,
   },
   assumptions: BASE_ASSUMPTIONS,
 };
@@ -565,6 +566,12 @@ export function validateScoringProfile(profile: ScoringProfile): string[] {
   }
   for (const [k, v] of Object.entries(profile.bonuses)) {
     if (!Number.isFinite(v) || v < 0) out.push(`bonus ${k} must be non-negative`);
+  }
+  if (profile.bonuses.detailedBlend > 1) out.push("bonus detailedBlend must be at most 1");
+  for (const [pos, gaps] of Object.entries(profile.detailedReference?.gaps ?? {})) {
+    for (const [cat, v] of Object.entries(gaps)) {
+      if (!Number.isFinite(v)) out.push(`detailed reference gap ${pos}.${cat} must be finite`);
+    }
   }
   return out;
 }

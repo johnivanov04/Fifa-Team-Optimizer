@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EXIT_IMPORT_ERRORS, EXIT_OK, EXIT_USAGE, runCli, type CliIO } from "../src/cli/run.js";
 import { clubDoc, rawGoalkeeper } from "./fixtures/builders.js";
+import { datasetDoc, EVIDENCE } from "./fixtures/metadata.js";
 import { card, nextTime, withTempDir } from "./fixtures/sync.js";
 
 function harness(files: Record<string, unknown>) {
@@ -57,6 +58,10 @@ async function withStore(fn: (run: ReturnType<typeof harness>, store: string[]) 
       "club.json": CLUB,
       "classes.json": { "1": "standard", "10": "hall-of-fut" },
       "bad-classes.json": { "1": "legend" },
+      // Every outfield fixture card carries PlayStyle code 3; this verifies its name.
+      "meta.json": datasetDoc({
+        codes: { playStyle: [{ code: 3, label: "Finesse Shot", evidence: EVIDENCE }] },
+      }),
     });
     const store = ["--store", dir];
     expect((await run("import", "club.json", ...store)).code).toBe(EXIT_OK);
@@ -193,9 +198,44 @@ describe("CLI optimize", () => {
     });
   });
 
+  it("optimizes on enhanced scores only with metadata, leaving baseline the default", async () => {
+    await withStore(async (run, store) => {
+      interface Out {
+        lineups: { scoreSource: string; slots: { slotId: string; positionalScore: number }[] }[];
+      }
+      const st = (o: Out) => o.lineups[0]?.slots.find((x) => x.slotId === "ST")?.positionalScore;
+      const base = JSON.parse(
+        (await run("optimize", "--json", "--count", "1", ...store)).stdout,
+      ) as Out;
+      expect(base.lineups[0]?.scoreSource).toBe("baseline");
+      const enhanced = JSON.parse(
+        (
+          await run(
+            "optimize",
+            "--json",
+            "--count",
+            "1",
+            "--score-source",
+            "enhanced-conservative",
+            "--metadata",
+            "meta.json",
+            ...store,
+          )
+        ).stdout,
+      ) as Out;
+      expect(enhanced.lineups[0]?.scoreSource).toBe("enhanced-conservative");
+      // Finesse Shot is worth 1.5 at ST in the balanced profile; nothing else is known.
+      expect((st(enhanced) ?? 0) - (st(base) ?? 0)).toBeCloseTo(1.5, 9);
+    });
+  });
+
   it("rejects bad options", async () => {
     await withStore(async (run, store) => {
       for (const args of [
+        ["--score-source", "vibes"],
+        ["--score-source", "enhanced-conservative"],
+        ["--score-source", "enhanced-experimental"],
+        ["--metadata", "meta.json"],
         ["--objective", "vibes"],
         ["--loans", "all"],
         ["--min-chemistry", "40"],

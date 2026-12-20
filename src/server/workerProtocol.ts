@@ -4,6 +4,7 @@
 import type { Formation, Manager } from "../chemistry/types.js";
 import type { OwnedPlayer } from "../domain/player.js";
 import type { ObjectiveMode, OptimizationResult } from "../optimizer/types.js";
+import type { DetailedReference, ScoringCard, ScoringMode } from "../scoring/types.js";
 import type { DeclaredClassification } from "./api.js";
 
 /** Everything the worker needs, as structured-clone-safe data. */
@@ -25,6 +26,12 @@ export interface JobInput {
   readonly strictChemistry: boolean;
   readonly club: { readonly observed: number; readonly expectedTotal: number | null };
   readonly nowEpochSeconds: number;
+  /** Absent or baseline: face attributes only (the established default). */
+  readonly scoringMode?: ScoringMode;
+  /** Enhanced modes: mode-specific scoring cards by item ID, built by the server. */
+  readonly scoringCards?: readonly (readonly [number, ScoringCard])[];
+  /** Enhanced modes: the frozen detailed-adjustment reference. */
+  readonly detailedReference?: DetailedReference;
   /** Test-only: block without polling the cancel flag (honoured only when enabled). */
   readonly testHangMs?: number;
 }

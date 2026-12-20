@@ -1,10 +1,12 @@
 /**
  * Writes synthetic club export files for the browser tests, plus a synthetic
- * metadata dataset naming two of the small club's cards. The web server is
- * already running (Playwright starts it first) but loads metadata lazily, on
- * the first club request.
+ * metadata dataset naming two of the small club's cards and giving the other
+ * cards consistent detailed attributes and invented PlayStyle names (for the
+ * enhanced scoring modes). The web server is already running (Playwright
+ * starts it first) but loads metadata lazily, on the first club request.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
+import { enhancedMetadata, enhancedRawClub } from "../test/fixtures/enhancedClub.js";
 import { syntheticRawClub } from "../test/fixtures/rawClub.js";
 
 export const SMALL_CLUB = "test-results/e2e-files/synthetic-club.json";
@@ -20,11 +22,11 @@ export const NAMED_LEAGUE = "Synthetic Premier Division";
 
 export default function setup(): void {
   mkdirSync("test-results/e2e-files", { recursive: true });
-  const small = syntheticRawClub({ size: 60, seed: 7 });
+  const small = enhancedRawClub({ size: 60, seed: 7 });
   writeFileSync(SMALL_CLUB, JSON.stringify(small));
   writeFileSync(LARGE_CLUB, JSON.stringify(syntheticRawClub({ size: 1200, seed: 3 })));
 
-  const items = (small as { itemData: Record<string, unknown>[] }).itemData
+  const items = small.itemData
     .filter((x) => x["loans"] === undefined)
     .sort((a, b) => Number(a["rating"]) - Number(b["rating"]))
     .slice(0, NAMED.length);
@@ -50,7 +52,11 @@ export default function setup(): void {
         name: { display: NAMED[i]?.display, common: NAMED[i]?.common },
         heightCm: NAMED[i]?.heightCm,
       })),
-      cards: [],
+      // Card-version records for every card except the two named ones, which
+      // keep "no card record" (their detail stays unavailable, never guessed).
+      cards: (enhancedMetadata(small) as { cards: { resourceId: unknown }[] }).cards.filter(
+        (c) => !items.some((x) => x["resourceId"] === c.resourceId),
+      ),
       codes: { league: [{ code: items[0]?.["leagueId"], label: NAMED_LEAGUE, evidence }] },
       formations: [],
     }),

@@ -9,7 +9,17 @@ import { FORMATIONS } from "../chemistry/formations.js";
 import { LineupFileError, parseLineupFile, resolveLineup } from "../chemistry/lineupFile.js";
 import { FC27_RULESET } from "../chemistry/rules.js";
 import { validateLineup, type LoanPolicy } from "../chemistry/validate.js";
-import { enrichPlayers } from "../enrichment/enrich.js";
+import { enrichPlayers, type EnrichedPlayer } from "../enrichment/enrich.js";
+import {
+  inferPlayStyleMappings,
+  type PlayStyleInference,
+} from "../enrichment/playStyleInference.js";
+import {
+  buildScoringReference,
+  ScoringReferenceSchema,
+  scoringCardsFor,
+  type ScoringReference,
+} from "../enrichment/scoringReference.js";
 import { buildEnrichmentReport } from "../enrichment/report.js";
 import { MetadataCatalog, type LoadedDataset } from "../metadata/catalog.js";
 import { LocalMetadataProvider } from "../metadata/providers.js";
@@ -25,6 +35,7 @@ import {
   type RankBy,
 } from "../scoring/engine.js";
 import { toScoringCard } from "../scoring/input.js";
+import { withDetailedReference } from "../scoring/faceModel.js";
 import { evaluateLineup } from "../scoring/lineup.js";
 import {
   adjustProfile,
@@ -104,6 +115,8 @@ export interface CliIO {
   readonly readFile: (path: string) => Promise<string>;
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
+  /** Writes a text file (creating folders); used by scoring-reference --out. */
+  readonly writeFile?: (path: string, text: string) => Promise<void>;
   /** Clock for snapshot timestamps (defaults to the system clock). */
   readonly now?: () => Date;
   /** Cancels an in-progress import (e.g. on Ctrl-C). */
@@ -137,6 +150,8 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club rank-all [options]
        fc27-club compare-players <position> <itemId> <itemId> [more...] [options]
        fc27-club score-coverage [options]
+       fc27-club playstyle-evidence --metadata <file> [options]
+       fc27-club scoring-reference --metadata <file> [--out <file>] [options]
        fc27-club optimize [options]
        fc27-club import-plan [options]
        fc27-club datafluxor-import [options]
@@ -162,6 +177,10 @@ Commands:
   rank-all    Top cards for every supported position.
   compare-players  Compare owned cards for a position, with explanations.
   score-coverage   Report which scoring components have data.
+  scoring-reference  Build a frozen scoring reference for the enhanced modes
+                   (needs --metadata; --out <file> writes it).
+  playstyle-evidence  Show inferred PlayStyle code mappings and their evidence
+                   (needs --metadata). Offline; nothing is verified by it.
   optimize    Find the best starting XI(s) for the snapshot's cards.
   import-plan Estimate the DataFluxor requests a metadata import of the
               snapshot's cards would need, and show the license gate.
@@ -200,6 +219,10 @@ Options:
   --adjust <attr=x>        (scoring) Multiply a face-attribute weight; repeat.
   --position <pos>         (score) Score only this position.
   --rank-by <k>            (rank) baseline | enriched | rating (default baseline).
+  --score-mode <m>         (scoring, with --metadata) Evidence for the enriched
+                           score: enhanced-conservative (default) or
+                           enhanced-experimental (adds strongly supported
+                           inferred PlayStyle mappings, marked "inferred").
   --include-ineligible     (rank) Also rank cards not eligible for the position.
   --sensitivity            (rank) Show ranking sensitivity to weight changes.
   --metadata <file>        Also for score, rank, rank-all, compare-players and
@@ -223,7 +246,12 @@ Optimize options:
                            manager (default when omitted).
   --classifications <file> JSON {"<itemId>": "standard"|"icon"|"hero"|"hall-of-fut"}.
   --strict-chemistry       Exclude cards without a declared classification.
-  --score-source <s>       baseline | rating (default baseline).
+  --score-source <s>       baseline | rating | enhanced-conservative |
+                           enhanced-experimental (default baseline). The
+                           enhanced sources need --metadata.
+  --metadata <file>        (optimize) Metadata dataset(s) for enhanced sources.
+  --reference <file>       (optimize, scoring) Frozen scoring reference; without
+                           it one is built from the snapshot (not frozen).
   --time-limit <seconds>   Total time budget (default 10).
   --solver <s>             auto | highs | branch-and-bound (default auto:
                            HiGHS for chemistry objectives, branch-and-bound
@@ -280,6 +308,8 @@ type Command =
   | "rank-all"
   | "compare-players"
   | "score-coverage"
+  | "playstyle-evidence"
+  | "scoring-reference"
   | "optimize"
   | "import-plan"
   | "datafluxor-import";
@@ -307,7 +337,18 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "json",
   ],
   profiles: ["json"],
-  score: ["store", "snapshot", "metadata", "profile", "adjust", "json", "position", "role"],
+  score: [
+    "store",
+    "snapshot",
+    "metadata",
+    "profile",
+    "adjust",
+    "json",
+    "position",
+    "role",
+    "score-mode",
+    "reference",
+  ],
   rank: [
     "store",
     "snapshot",
@@ -320,10 +361,43 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "rank-by",
     "include-ineligible",
     "sensitivity",
+    "score-mode",
+    "reference",
   ],
-  "rank-all": ["store", "snapshot", "metadata", "profile", "adjust", "json", "limit"],
-  "compare-players": ["store", "snapshot", "metadata", "profile", "adjust", "json", "role"],
-  "score-coverage": ["store", "snapshot", "metadata", "profile", "adjust", "json"],
+  "rank-all": [
+    "store",
+    "snapshot",
+    "metadata",
+    "profile",
+    "adjust",
+    "json",
+    "limit",
+    "score-mode",
+    "reference",
+  ],
+  "compare-players": [
+    "store",
+    "snapshot",
+    "metadata",
+    "profile",
+    "adjust",
+    "json",
+    "role",
+    "score-mode",
+    "reference",
+  ],
+  "score-coverage": [
+    "store",
+    "snapshot",
+    "metadata",
+    "profile",
+    "adjust",
+    "json",
+    "score-mode",
+    "reference",
+  ],
+  "playstyle-evidence": ["store", "snapshot", "metadata", "json"],
+  "scoring-reference": ["store", "snapshot", "metadata", "out", "json"],
   optimize: [
     "store",
     "snapshot",
@@ -346,6 +420,8 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "classifications",
     "strict-chemistry",
     "score-source",
+    "metadata",
+    "reference",
     "time-limit",
     "explain",
     "solver",
@@ -425,6 +501,9 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         classifications: { type: "string" },
         "strict-chemistry": { type: "boolean" },
         "score-source": { type: "string" },
+        "score-mode": { type: "string" },
+        reference: { type: "string" },
+        out: { type: "string" },
         "time-limit": { type: "string" },
         explain: { type: "boolean" },
         solver: { type: "string" },
@@ -566,7 +645,28 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
             rankBy: parseRankBy(values["rank-by"]),
             includeIneligible: values["include-ineligible"] === true,
             sensitivity: values.sensitivity === true,
+            mode: parseEnhancedMode(values["score-mode"], "--score-mode"),
+            reference: values.reference,
           },
+          io,
+        );
+      case "scoring-reference":
+        requireArgs(args, 0, "scoring-reference takes options only");
+        return await runScoringReference(
+          values.snapshot ?? "latest",
+          values.metadata ?? [],
+          values.out,
+          store,
+          json,
+          io,
+        );
+      case "playstyle-evidence":
+        requireArgs(args, 0, "playstyle-evidence takes options only");
+        return await runPlayStyleEvidence(
+          values.snapshot ?? "latest",
+          values.metadata ?? [],
+          store,
+          json,
           io,
         );
       case "optimize":
@@ -1110,6 +1210,8 @@ interface OptimizeValues {
   readonly classifications?: string | undefined;
   readonly "strict-chemistry"?: boolean | undefined;
   readonly "score-source"?: string | undefined;
+  readonly metadata?: string[] | undefined;
+  readonly reference?: string | undefined;
   readonly "time-limit"?: string | undefined;
   readonly explain?: boolean | undefined;
   readonly solver?: string | undefined;
@@ -1171,9 +1273,23 @@ async function runOptimize(
   if (loans !== "exclude" && loans !== "active")
     throw new UsageError('--loans must be "exclude" or "active".');
   const scoreSource = v["score-source"] ?? "baseline";
-  if (scoreSource !== "baseline" && scoreSource !== "rating") {
-    throw new UsageError('--score-source must be "baseline" or "rating".');
+  if (
+    scoreSource !== "baseline" &&
+    scoreSource !== "rating" &&
+    scoreSource !== "enhanced-conservative" &&
+    scoreSource !== "enhanced-experimental"
+  ) {
+    throw new UsageError(
+      '--score-source must be "baseline", "rating", "enhanced-conservative" or "enhanced-experimental".',
+    );
   }
+  const enhanced =
+    scoreSource === "enhanced-conservative" || scoreSource === "enhanced-experimental";
+  const metadataFiles = v.metadata ?? [];
+  if (enhanced && metadataFiles.length === 0)
+    throw new UsageError(`--score-source ${scoreSource} needs --metadata <file>.`);
+  if (!enhanced && metadataFiles.length > 0)
+    throw new UsageError("--metadata applies only to the enhanced score sources.");
   const weightText = v["chemistry-weight"];
   let chemistryWeight: number | undefined;
   if (weightText !== undefined) {
@@ -1195,7 +1311,7 @@ async function runOptimize(
   });
   const formations = selectFormations(v);
   const managers = parseManagers(v.manager);
-  const profile = resolveProfile(v.profile ?? "balanced", v.adjust ?? []);
+  let profile = resolveProfile(v.profile ?? "balanced", v.adjust ?? []);
 
   const declared = new Map<number, ChemistryProfile>();
   if (v.classifications !== undefined) {
@@ -1219,7 +1335,14 @@ async function runOptimize(
   }
 
   const snapshot = await store.resolve(v.snapshot ?? "latest");
-  const cards = toOptimizerCards(snapshot.players, declared);
+  let modeCards: ReadonlyMap<number, ScoringCard> | undefined;
+  if (enhanced) {
+    const built = await scoringCards(snapshot, metadataFiles, io, scoreSource, v.reference);
+    if ("exitCode" in built) return built.exitCode;
+    modeCards = new Map(built.cards.map((c) => [c.itemId ?? -1, c]));
+    profile = withDetailedReference(profile, built.reference?.detailed);
+  }
+  const cards = toOptimizerCards(snapshot.players, declared, modeCards);
   let highs: HighsInstance | undefined;
   if (solver !== "branch-and-bound") {
     try {
@@ -1324,15 +1447,152 @@ function parsePosition(value: string | undefined): ScoringPosition {
   throw new UsageError(`Position must be one of ${SCORING_POSITIONS.join(", ")}.`);
 }
 
+type EnhancedMode = "enhanced-conservative" | "enhanced-experimental";
+
+function parseEnhancedMode(value: string | undefined, flag: string): EnhancedMode {
+  if (value === undefined || value === "enhanced-conservative") return "enhanced-conservative";
+  if (value === "enhanced-experimental") return value;
+  throw new UsageError(`${flag} must be "enhanced-conservative" or "enhanced-experimental".`);
+}
+
+async function enrichedWithInference(
+  snapshot: ClubSnapshot,
+  metadata: readonly string[],
+  io: CliIO,
+): Promise<
+  { enriched: EnrichedPlayer[]; inference: PlayStyleInference | null } | { exitCode: number }
+> {
+  const load = await loadCatalog(metadata, io);
+  if (!load.ok) return { exitCode: load.exitCode };
+  if (metadata.length === 0) return { enriched: [], inference: null };
+  const enriched = enrichPlayers(snapshot.players, load.catalog);
+  return { enriched, inference: inferPlayStyleMappings(enriched) };
+}
+
+/**
+ * Mode-specific scoring cards plus the scoring reference used: the frozen
+ * reference file when given, otherwise one built from this snapshot (noted on
+ * stderr, because its scores move when the club changes).
+ */
 async function scoringCards(
   snapshot: ClubSnapshot,
   metadata: readonly string[],
   io: CliIO,
-): Promise<{ cards: ScoringCard[] } | { exitCode: number }> {
-  const load = await loadCatalog(metadata, io);
-  if (!load.ok) return { exitCode: load.exitCode };
-  const enriched = metadata.length > 0 ? enrichPlayers(snapshot.players, load.catalog) : [];
-  return { cards: snapshot.players.map((p, i) => toScoringCard(p, enriched[i] ?? null)) };
+  mode: EnhancedMode = "enhanced-conservative",
+  referenceFile?: string,
+): Promise<{ cards: ScoringCard[]; reference: ScoringReference | null } | { exitCode: number }> {
+  const loaded = await enrichedWithInference(snapshot, metadata, io);
+  if ("exitCode" in loaded) return loaded;
+  if (metadata.length === 0) {
+    return {
+      cards: snapshot.players.map((p) => toScoringCard(p, null, { mode })),
+      reference: null,
+    };
+  }
+  let reference: ScoringReference;
+  if (referenceFile !== undefined) {
+    let data: unknown;
+    try {
+      data = JSON.parse(await io.readFile(referenceFile)) as unknown;
+    } catch (err) {
+      io.stderr(`Cannot read scoring reference: ${errorMessage(err)}\n`);
+      return { exitCode: EXIT_USAGE };
+    }
+    const parsed = ScoringReferenceSchema.safeParse(data);
+    if (!parsed.success) {
+      io.stderr("Invalid scoring reference file.\n");
+      return { exitCode: EXIT_USAGE };
+    }
+    reference = parsed.data;
+  } else {
+    reference = buildScoringReference(
+      snapshot.id,
+      snapshot.players,
+      loaded.enriched,
+      (io.now ?? (() => new Date()))(),
+    );
+    io.stderr(
+      `Note: scoring reference built from snapshot ${snapshot.id} (not frozen; pass --reference <file> for stable scores).\n`,
+    );
+  }
+  return {
+    cards: scoringCardsFor(snapshot.players, loaded.enriched, mode, reference),
+    reference,
+  };
+}
+
+async function runScoringReference(
+  snapshotRef: string,
+  metadata: readonly string[],
+  out: string | undefined,
+  store: SnapshotStore,
+  json: boolean,
+  io: CliIO,
+): Promise<number> {
+  if (metadata.length === 0) throw new UsageError("scoring-reference needs --metadata <file>.");
+  const snapshot = await store.resolve(snapshotRef);
+  const loaded = await enrichedWithInference(snapshot, metadata, io);
+  if ("exitCode" in loaded) return loaded.exitCode;
+  const reference = buildScoringReference(
+    snapshot.id,
+    snapshot.players,
+    loaded.enriched,
+    (io.now ?? (() => new Date()))(),
+  );
+  const text = JSON.stringify(reference, null, 2) + "\n";
+  if (out !== undefined) {
+    if (!io.writeFile) throw new UsageError("Writing files is not supported here.");
+    await io.writeFile(out, text);
+  }
+  io.stdout(
+    json || out === undefined
+      ? text
+      : `Scoring reference ${reference.id} written to ${out}: ${String(reference.source.consistencyCheckedCards)} consistency-checked card(s), ${String(reference.playStyles.mappings.length)} inferred PlayStyle mapping(s).\n`,
+  );
+  return EXIT_OK;
+}
+
+async function runPlayStyleEvidence(
+  snapshotRef: string,
+  metadata: readonly string[],
+  store: SnapshotStore,
+  json: boolean,
+  io: CliIO,
+): Promise<number> {
+  if (metadata.length === 0) throw new UsageError("playstyle-evidence needs --metadata <file>.");
+  const snapshot = await store.resolve(snapshotRef);
+  const loaded = await enrichedWithInference(snapshot, metadata, io);
+  if ("exitCode" in loaded) return loaded.exitCode;
+  const inference = loaded.inference;
+  if (!inference) return EXIT_OK;
+  io.stdout(
+    json
+      ? JSON.stringify({ snapshotId: snapshot.id, inference }, null, 2) + "\n"
+      : formatPlayStyleEvidence(inference),
+  );
+  return EXIT_OK;
+}
+
+function formatPlayStyleEvidence(inf: PlayStyleInference): string {
+  const lines = [
+    `PlayStyle code evidence (ALL INFERRED; none verified): ${String(inf.usableCards)} usable card(s), ${String(inf.excludedCards)} excluded (modified, unmatched or count mismatch).`,
+    `Strong = one candidate, ≥${String(inf.policy.minPlayers)} players, closest rival ruled out by ≥${String(inf.policy.minSeparation)} players. Only strong mappings are scored, and only in enhanced-experimental mode.`,
+    "",
+    "  code  name                  strength      players  PS+  rival (players ruling it out)",
+  ];
+  for (const c of inf.codes) {
+    lines.push(
+      `  ${String(c.code).padStart(4)}  ${(c.name ?? (c.candidates.join(" / ") || "-")).padEnd(20)}  ${c.strength.padEnd(12)}  ${String(c.players).padStart(7)}  ${String(c.plusCards).padStart(3)}  ${c.closestRival ? `${c.closestRival.name} (${String(c.closestRival.separatingPlayers)})` : "-"}`,
+    );
+  }
+  const counts = new Map<string, number>();
+  for (const c of inf.codes) counts.set(c.strength, (counts.get(c.strength) ?? 0) + 1);
+  lines.push(
+    "",
+    `Totals: ${[...counts].map(([k, n]) => `${k} ${String(n)}`).join(", ")}.`,
+    "Names come from the reference source; a mapping is only as good as its per-card names.",
+  );
+  return lines.join("\n") + "\n";
 }
 
 function roleError<T>(fn: () => T): T {
@@ -1359,15 +1619,17 @@ async function runScoring(
     rankBy: RankBy;
     includeIneligible: boolean;
     sensitivity: boolean;
+    mode: EnhancedMode;
+    reference: string | undefined;
   },
   io: CliIO,
 ): Promise<number> {
   const snapshot = await opts.store.resolve(opts.snapshotRef);
-  const loaded = await scoringCards(snapshot, opts.metadata, io);
+  const loaded = await scoringCards(snapshot, opts.metadata, io, opts.mode, opts.reference);
   if ("exitCode" in loaded) return loaded.exitCode;
   const { cards } = loaded;
   const owned = new Map<number, OwnedPlayer>(snapshot.players.map((p) => [p.itemId, p]));
-  const { profile } = opts;
+  const profile = withDetailedReference(opts.profile, loaded.reference?.detailed);
   const role = opts.role === undefined ? {} : { roleId: opts.role };
   const out = (value: unknown, text: () => string): void => {
     io.stdout(opts.json ? JSON.stringify(value, null, 2) + "\n" : text());

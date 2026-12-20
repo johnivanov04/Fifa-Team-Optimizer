@@ -25,6 +25,7 @@ import type {
   SaveSquadRequestDto,
   SnapshotsDto,
   StatusDto,
+  ScoringMode,
 } from "./types.js";
 
 const CLIENT_HEADER = "X-FC27-Client";
@@ -82,8 +83,11 @@ export const api = {
   status: () => call<StatusDto>("GET", "/api/status"),
   meta: () => call<MetaDto>("GET", "/api/meta"),
   snapshots: () => call<SnapshotsDto>("GET", "/api/snapshots"),
-  club: (snapshotId: string | null, profileId: string) =>
-    call<ClubDto>("GET", `/api/club${q({ snapshot: snapshotId, profile: profileId })}`),
+  club: (snapshotId: string | null, profileId: string, mode: ScoringMode) =>
+    call<ClubDto>(
+      "GET",
+      `/api/club${q({ snapshot: snapshotId, profile: profileId, mode: mode === "baseline" ? null : mode })}`,
+    ),
   importClub: (req: ImportRequestDto) => call<ImportResultDto>("POST", "/api/import", req),
   preferences: () => call<PreferencesDto>("GET", "/api/preferences"),
   savePreferences: (p: PreferencesDto) => call<PreferencesDto>("PUT", "/api/preferences", p),

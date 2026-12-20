@@ -168,6 +168,7 @@ function summary(over: Partial<ResultSummaryDto>): ResultSummaryDto {
     savedAt: "2026-12-07T00:00:00.000Z",
     snapshotId: "s",
     profileName: "Balanced",
+    scoringMode: "baseline",
     objective: "balanced",
     minChemistry: 0,
     purpose: "main",

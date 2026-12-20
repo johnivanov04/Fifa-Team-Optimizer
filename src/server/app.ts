@@ -8,11 +8,18 @@ import { join } from "node:path";
 import { getFormation, FORMATIONS } from "../chemistry/formations.js";
 import { FC27_RULESET } from "../chemistry/rules.js";
 import type { ChemistryProfile, Formation } from "../chemistry/types.js";
-import type { EnrichedPlayer } from "../enrichment/enrich.js";
+import { enrichPlayer, type EnrichedPlayer } from "../enrichment/enrich.js";
 import type { MetadataCatalog } from "../metadata/catalog.js";
 import { LocalFileProvider } from "../providers/localFile.js";
 import { getScoringProfile, SCORING_PROFILES } from "../scoring/profiles.js";
-import type { ScoringProfile } from "../scoring/types.js";
+import type { ScoringCard, ScoringMode, ScoringProfile } from "../scoring/types.js";
+import {
+  buildScoringReference,
+  inferredPlayStyleMap,
+  type ScoringReference,
+} from "../enrichment/scoringReference.js";
+import { withDetailedReference } from "../scoring/faceModel.js";
+import { scoreBreakdown } from "./scoreBreakdown.js";
 import { isCompleteSnapshot, type ClubSnapshot } from "../snapshots/snapshot.js";
 import { SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
 import { syncToStore } from "../sync/sync.js";
@@ -40,6 +47,7 @@ import type {
   SavedSquadSummaryDto,
   SnapshotsDto,
   StatusDto,
+  ScoringReferenceSummaryDto,
 } from "./api.js";
 import { buildCards, buildOverview, loadLocalCatalog, snapshotSummary } from "./club.js";
 import { BusyError, JobManager, type JobManagerOptions, type JobRecord } from "./jobs.js";
@@ -111,6 +119,47 @@ interface ClubView {
   readonly cards: readonly ClubCardDto[];
   readonly byId: ReadonlyMap<number, ClubCardDto>;
   readonly enriched: readonly EnrichedPlayer[];
+  readonly mode: ScoringMode;
+  /** The tactical profile with the scoring reference attached (enhanced modes). */
+  readonly profile: ScoringProfile;
+  readonly reference: ScoringReference | null;
+  /** The scoring cards the club scores were computed from (shared with lineups and the solver). */
+  readonly scoringCards: ReadonlyMap<number, ScoringCard>;
+}
+
+export const SCORING_MODE_INFO: MetaDto["scoringModes"] = [
+  {
+    id: "baseline",
+    name: "Baseline",
+    description: "Face attributes only. The established default.",
+  },
+  {
+    id: "enhanced-conservative",
+    name: "Enhanced conservative",
+    description:
+      "Adds the detailed-attribute mix for cards whose provider attributes are consistent with the owned card. No PlayStyle or role points.",
+  },
+  {
+    id: "enhanced-experimental",
+    name: "Enhanced experimental",
+    description:
+      "Also adds PlayStyle points through INFERRED code mappings (not verified in-game).",
+  },
+];
+
+function referenceSummary(r: ScoringReference): ScoringReferenceSummaryDto {
+  return {
+    id: r.id,
+    createdAt: r.createdAt,
+    snapshotId: r.source.snapshotId,
+    consistencyCheckedCards: r.source.consistencyCheckedCards,
+    inferenceCards: r.source.inferenceCards,
+    inferredPlayStyleMappings: r.playStyles.mappings.length,
+  };
+}
+
+function scoringOf(r: StoredResult): { mode: ScoringMode; referenceId: string | null } {
+  return r.scoring ?? { mode: "baseline", referenceId: null };
 }
 
 type Declarations = Readonly<Record<string, DeclaredClassification>>;
@@ -154,6 +203,8 @@ interface JobContext {
   readonly settings: OptimizeRequestDto;
   readonly snapshotId: string;
   readonly profile: ScoringProfile;
+  readonly mode: ScoringMode;
+  readonly reference: ScoringReference | null;
   readonly classifications: Declarations;
   view: Promise<OptimizationViewDto> | null;
 }
@@ -171,6 +222,7 @@ export class App {
   readonly #dataDir: string;
   readonly #now: () => Date;
   #catalog: Promise<MetadataCatalog> | null = null;
+  #activeReference: Promise<ScoringReference> | null = null;
   #importing = false;
   readonly #clubCache = new Map<string, ClubView>();
   readonly #jobCtx = new Map<string, JobContext>();
@@ -221,6 +273,7 @@ export class App {
         slots: f.slots.map((s) => ({ id: s.id, position: s.position })),
       })),
       profiles: SCORING_PROFILES.map(profileDto),
+      scoringModes: SCORING_MODE_INFO,
       ruleset: RULESET,
     };
   }
@@ -253,38 +306,119 @@ export class App {
     return this.store.load(pick.id);
   }
 
+  #mode(value: string | null): ScoringMode {
+    if (value === null) return "baseline";
+    const m = SCORING_MODE_INFO.find((x) => x.id === value);
+    if (!m) throw new HttpError(400, `Unknown scoring mode "${value}".`);
+    return m.id;
+  }
+
   #profile(id: string): ScoringProfile {
     const p = getScoringProfile(id);
     if (!p) throw new HttpError(400, `Unknown tactical profile "${id}".`);
     return p;
   }
 
-  async #clubView(snapshotId: string | null, profile: ScoringProfile): Promise<ClubView> {
-    const snapshot = await this.#resolveSnapshot(snapshotId);
-    const prefs = await this.state.preferences();
-    const key = JSON.stringify([snapshot.id, profile.id, prefs]);
-    const hit = this.#clubCache.get(key);
-    if (hit) return hit;
+  /**
+   * The scoring reference for an enhanced mode: the one a stored result names,
+   * or else the active reference. The first enhanced request with no active
+   * reference builds one from the latest complete snapshot and FREEZES it; it
+   * is never rebuilt implicitly, so imports do not move enhanced scores.
+   */
+  async #reference(
+    mode: ScoringMode,
+    referenceId?: string | null,
+  ): Promise<ScoringReference | null> {
+    if (mode === "baseline") return null;
+    if (referenceId) {
+      const r = await this.state.getReference(referenceId);
+      if (!r)
+        throw new HttpError(
+          409,
+          `The scoring reference ${referenceId} this result was generated with is missing, so it cannot be re-evaluated.`,
+        );
+      return r;
+    }
+    this.#activeReference ??= this.#loadOrFreezeReference();
+    try {
+      return await this.#activeReference;
+    } catch (err) {
+      this.#activeReference = null;
+      throw err;
+    }
+  }
+
+  async #loadOrFreezeReference(): Promise<ScoringReference> {
+    const active = await this.state.activeReference();
+    if (active) return active;
+    const snapshot = await this.#resolveSnapshot(null);
     this.#catalog ??= loadLocalCatalog(this.#dataDir);
     const catalog = await this.#catalog;
-    const { cards, enriched } = buildCards(snapshot, catalog, { profile, prefs });
+    const enriched = snapshot.players.map((p) => enrichPlayer(p, catalog));
+    const ref = buildScoringReference(snapshot.id, snapshot.players, enriched, this.#now());
+    if (ref.source.consistencyCheckedCards === 0)
+      throw new HttpError(
+        409,
+        "Enhanced scoring needs local card metadata with detailed attributes; none of this club's cards have any. Baseline scoring is unaffected.",
+      );
+    await this.state.saveReference(ref);
+    await this.state.setActiveReference(ref.id);
+    return ref;
+  }
+
+  async #clubView(
+    snapshotId: string | null,
+    base: ScoringProfile,
+    mode: ScoringMode = "baseline",
+    reference: ScoringReference | null = null,
+  ): Promise<ClubView> {
+    const snapshot = await this.#resolveSnapshot(snapshotId);
+    const prefs = await this.state.preferences();
+    const key = JSON.stringify([snapshot.id, base.id, mode, reference?.id ?? null, prefs]);
+    const hit = this.#clubCache.get(key);
+    if (hit) return hit;
+    if (mode !== "baseline" && !reference)
+      throw new Error("Internal error: an enhanced mode needs a scoring reference.");
+    this.#catalog ??= loadLocalCatalog(this.#dataDir);
+    const catalog = await this.#catalog;
+    const profile = mode === "baseline" ? base : withDetailedReference(base, reference?.detailed);
+    const inferredPlayStyles =
+      mode === "enhanced-experimental" && reference ? inferredPlayStyleMap(reference) : undefined;
+    const { cards, enriched, scoringCards } = buildCards(snapshot, catalog, {
+      profile,
+      prefs,
+      mode,
+      ...(inferredPlayStyles ? { inferredPlayStyles } : {}),
+    });
     const view: ClubView = {
       snapshot,
       cards,
       enriched,
       byId: new Map(cards.map((c) => [c.itemId, c])),
+      mode,
+      profile,
+      reference,
+      scoringCards,
     };
     if (this.#clubCache.size >= 8) this.#clubCache.clear();
     this.#clubCache.set(key, view);
     return view;
   }
 
-  async club(snapshotId: string | null, profileId: string): Promise<ClubDto> {
+  async club(
+    snapshotId: string | null,
+    profileId: string,
+    modeParam: string | null = null,
+  ): Promise<ClubDto> {
     const profile = this.#profile(profileId);
-    const v = await this.#clubView(snapshotId, profile);
+    const mode = this.#mode(modeParam);
+    const reference = await this.#reference(mode);
+    const v = await this.#clubView(snapshotId, profile, mode, reference);
     return {
       snapshot: snapshotSummary(v.snapshot),
       profileId: profile.id,
+      scoringMode: mode,
+      scoringReference: reference ? referenceSummary(reference) : null,
       cards: v.cards,
       overview: buildOverview(v.snapshot, v.cards, v.enriched),
     };
@@ -378,7 +512,23 @@ export class App {
     });
     const snapshot = await this.#resolveSnapshot(req.snapshotId);
     const prefs = await this.state.preferences();
+    const mode = req.scoringMode;
+    const reference = await this.#reference(mode);
+    const scoring =
+      mode === "baseline"
+        ? {}
+        : await (async () => {
+            const view = await this.#clubView(snapshot.id, profile, mode, reference);
+            return {
+              scoringMode: mode,
+              scoringCards: [...view.scoringCards],
+              ...(view.profile.detailedReference
+                ? { detailedReference: view.profile.detailedReference }
+                : {}),
+            };
+          })();
     const input: JobInput = {
+      ...scoring,
       players: snapshot.players,
       classifications: Object.entries(prefs.classifications).map(
         ([id, c]) => [Number(id), c] as const,
@@ -413,6 +563,8 @@ export class App {
       settings: { ...req, snapshotId: snapshot.id },
       snapshotId: snapshot.id,
       profile,
+      mode,
+      reference,
       classifications: { ...prefs.classifications },
       view: null,
     });
@@ -461,7 +613,7 @@ export class App {
   async #buildView(job: JobRecord, ctx: JobContext): Promise<OptimizationViewDto> {
     const result = job.result;
     if (!result) throw new Error("Internal error: no result to view.");
-    const club = await this.#clubView(ctx.snapshotId, ctx.profile);
+    const club = await this.#clubView(ctx.snapshotId, ctx.profile, ctx.mode, ctx.reference);
     const ids = new Set<number>();
     for (const l of result.lineups) {
       for (const s of l.slots) {
@@ -530,10 +682,11 @@ export class App {
     ctx: LineupContext;
     club: ClubView;
   }> {
-    const profile = this.#profile(req.profileId);
+    const base = this.#profile(req.profileId);
     const formation = getFormation(req.formationId);
     if (!formation) throw new HttpError(400, `Unknown formation "${req.formationId}".`);
-    const club = await this.#clubView(req.snapshotId, profile);
+    const reference = await this.#reference(req.scoringMode);
+    const club = await this.#clubView(req.snapshotId, base, req.scoringMode, reference);
     const prefs = await this.state.preferences();
     return {
       club,
@@ -542,7 +695,10 @@ export class App {
         declared: this.#declared(classifications ? { classifications } : prefs),
         formation,
         manager: req.manager,
-        profile,
+        profile: club.profile,
+        scoringMode: club.mode,
+        scoringCards: club.scoringCards,
+        scoringReferenceId: reference?.id ?? null,
         objective: req.objective,
         chemistryWeight: req.chemistryWeight,
         nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
@@ -590,6 +746,8 @@ export class App {
       slotId,
       position: r.position,
       score: r.score,
+      breakdown: scoreBreakdown(r.score, ctx.scoringMode ?? "baseline"),
+      scoringMode: ctx.scoringMode ?? "baseline",
       chemistry: r.chemistry,
       lineup: r.lineup,
       eligibleCount: r.eligibleCount,
@@ -658,6 +816,7 @@ export class App {
       result: view,
       steps: {},
       classifications: ctx.classifications,
+      scoring: { mode: ctx.mode, referenceId: ctx.reference?.id ?? null },
     };
     await this.state.saveResult(stored);
   }
@@ -674,10 +833,13 @@ export class App {
     r: StoredResult,
     original: DisplayLineupDto,
   ): Promise<{ ctx: LineupContext; club: ClubView; rules: ReplacementRules }> {
-    const profile = this.#profile(r.profile.id);
+    const base = this.#profile(r.profile.id);
     const formation = getFormation(original.formation.id);
     if (!formation) throw new HttpError(400, `Unknown formation "${original.formation.id}".`);
-    const club = await this.#clubView(r.snapshotId, profile);
+    // The result's own mode and frozen reference, never the current ones.
+    const scoring = scoringOf(r);
+    const reference = await this.#reference(scoring.mode, scoring.referenceId);
+    const club = await this.#clubView(r.snapshotId, base, scoring.mode, reference);
     const prefs = await this.state.preferences();
     return {
       club,
@@ -688,7 +850,10 @@ export class App {
         declared: this.#declared({ classifications: r.classifications ?? prefs.classifications }),
         formation,
         manager: original.manager,
-        profile,
+        profile: club.profile,
+        scoringMode: club.mode,
+        scoringCards: club.scoringCards,
+        scoringReferenceId: reference?.id ?? null,
         objective: r.settings.objective,
         chemistryWeight: r.settings.chemistryWeight,
         nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
@@ -707,7 +872,7 @@ export class App {
     const cards: Record<string, ClubCardDto> = { ...r.result.cards };
     const lineups: ResultLineupDto[] = [];
     for (const l of r.result.lineups) {
-      const original = displayFromSolver(l);
+      const original = displayFromSolver(l, scoringOf(r));
       const steps = r.steps[String(l.rank)] ?? [];
       let edited: DisplayLineupDto | null = null;
       if (steps.length > 0) {
@@ -732,6 +897,7 @@ export class App {
       settings: r.settings,
       profile: r.profile,
       ruleset: r.ruleset,
+      scoring: await this.#scoringSummary(r),
       result: r.result,
       lineups,
       cards,
@@ -741,6 +907,12 @@ export class App {
         newerSnapshotAt: newer?.createdAt ?? null,
       },
     };
+  }
+
+  async #scoringSummary(r: StoredResult): Promise<ResultRecordDto["scoring"]> {
+    const { mode, referenceId } = scoringOf(r);
+    const ref = referenceId ? await this.state.getReference(referenceId) : null;
+    return { mode, reference: ref ? referenceSummary(ref) : null };
   }
 
   async results(): Promise<ResultSummaryDto[]> {
@@ -754,6 +926,7 @@ export class App {
         savedAt: r.savedAt,
         snapshotId: r.snapshotId,
         profileName: r.profile.name,
+        scoringMode: scoringOf(r).mode,
         objective: r.settings.objective,
         minChemistry: r.settings.minChemistry,
         purpose: r.settings.purpose ?? "main",
@@ -791,7 +964,7 @@ export class App {
     const req = parse(EditRequestSchema, body);
     return this.#serialized(async () => {
       const r = await this.#stored(id);
-      const original = displayFromSolver(this.#lineupAt(r, req.rank));
+      const original = displayFromSolver(this.#lineupAt(r, req.rank), scoringOf(r));
       const steps = r.steps[String(req.rank)] ?? [];
       const current = replaySteps(slotsOf(original), steps);
       const { ctx, rules } = await this.#recordContext(r, original);
@@ -847,7 +1020,7 @@ export class App {
   async inspectResult(id: string, body: unknown): Promise<InspectDto> {
     const req = parse(ResultInspectRequestSchema, body);
     const r = await this.#stored(id);
-    const original = displayFromSolver(this.#lineupAt(r, req.rank));
+    const original = displayFromSolver(this.#lineupAt(r, req.rank), scoringOf(r));
     const current = replaySteps(slotsOf(original), r.steps[String(req.rank)] ?? []);
     const { ctx, club, rules } = await this.#recordContext(r, original);
     return this.#inspectDto(ctx, club, current, req.slotId, rules);
@@ -873,6 +1046,7 @@ export class App {
       snapshotId: record.snapshotId,
       formationId: lineup.formation.id,
       profile: record.profile,
+      scoringMode: record.scoring.mode,
       ruleset: record.ruleset,
       chemistry: lineup.chemistry,
       meanPositionalScore: lineup.meanPositionalScore,
@@ -892,9 +1066,27 @@ export class App {
   }
 
   /** Squads saved before Phase 6B stored the solver's lineup directly. */
-  #normalizeSquad(s: StoredSquad): StoredSquad {
-    if ("origin" in s && (s as Partial<StoredSquad>).origin !== undefined) return s;
-    const lineup = displayFromSolver(s.lineup as unknown as RecommendedLineup);
+  #normalizeSquad(stored: StoredSquad): StoredSquad {
+    // Squads saved before Phase 4B-B carry no scoring mode: they were baseline.
+    const s: StoredSquad =
+      (stored as Partial<StoredSquad>).scoringMode === undefined
+        ? { ...stored, scoringMode: "baseline" }
+        : stored;
+    if ("origin" in s && (s as Partial<StoredSquad>).origin !== undefined) {
+      const fill = (l: DisplayLineupDto): DisplayLineupDto =>
+        (l as Partial<DisplayLineupDto>).scoringMode === undefined
+          ? { ...l, scoringMode: "baseline", scoringReferenceId: null }
+          : l;
+      return {
+        ...s,
+        lineup: fill(s.lineup),
+        originalLineup: s.originalLineup ? fill(s.originalLineup) : null,
+      };
+    }
+    const lineup = displayFromSolver(s.lineup as unknown as RecommendedLineup, {
+      mode: "baseline",
+      referenceId: null,
+    });
     return {
       ...s,
       origin: "solver",
@@ -916,6 +1108,7 @@ export class App {
         snapshotId: s.snapshotId,
         formationId: s.formationId,
         profile: s.profile,
+        scoringMode: s.scoringMode,
         ruleset: s.ruleset,
         chemistry: s.chemistry,
         meanPositionalScore: s.meanPositionalScore,

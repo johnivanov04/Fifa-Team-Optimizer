@@ -17,6 +17,7 @@ import {
   type SortKey,
 } from "../lib/filters.js";
 import { fmt1, TRADEABILITY_LABEL } from "../lib/format.js";
+import { ScoringModeSelect } from "../components/ScoreBreakdown.js";
 import { useStore } from "../store.js";
 
 const POSITIONS = [
@@ -38,7 +39,8 @@ const POSITIONS = [
 ];
 
 export function Club() {
-  const { club, clubError, meta, clubProfileId, setClubProfileId } = useStore();
+  const { club, clubError, meta, clubProfileId, setClubProfileId, settings, setSettings } =
+    useStore();
   const [view, setView] = useState<"grid" | "table">("grid");
   const [filters, setFilters] = useState<CardFilters>(EMPTY_FILTERS);
   const [sortKey, setSortKey] = useState<SortKey>("rating");
@@ -179,6 +181,14 @@ export function Club() {
                 ))}
               </select>
             </label>
+            <ScoringModeSelect
+              id="club-scoring-mode"
+              value={settings.scoringMode}
+              modes={meta?.scoringModes ?? []}
+              onChange={(m) => {
+                setSettings((s) => ({ ...s, scoringMode: m }));
+              }}
+            />
             <Segmented
               label="View"
               value={view}

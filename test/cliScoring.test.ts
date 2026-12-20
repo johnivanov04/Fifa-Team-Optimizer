@@ -204,6 +204,38 @@ describe("CLI scoring", () => {
     });
   });
 
+  it("reports PlayStyle evidence as inferred and scores none of it below the threshold", async () => {
+    await withStore(async (run, store) => {
+      const r = await run("playstyle-evidence", "--metadata", "meta.json", ...store);
+      expect(r.code).toBe(EXIT_OK);
+      expect(r.stdout).toContain("ALL INFERRED; none verified");
+      // One reference card is far too little evidence: nothing is strong, so the
+      // experimental enriched score equals the conservative one.
+      const score = async (mode: string) =>
+        (
+          JSON.parse(
+            (
+              await run(
+                "score",
+                "2",
+                "--position",
+                "ST",
+                "--metadata",
+                "meta.json",
+                "--score-mode",
+                mode,
+                "--json",
+                ...store,
+              )
+            ).stdout,
+          ) as { scores: { enrichedScore: number }[] }
+        ).scores[0]?.enrichedScore;
+      const conservative = await score("enhanced-conservative");
+      expect(conservative).toEqual(expect.any(Number));
+      expect(await score("enhanced-experimental")).toBe(conservative);
+    });
+  });
+
   it("rejects bad input", async () => {
     await withStore(async (run, store) => {
       expect((await run("rank", "XX", ...store)).code).toBe(EXIT_USAGE);
@@ -214,6 +246,11 @@ describe("CLI scoring", () => {
       expect((await run("score", "999", ...store)).code).toBe(EXIT_USAGE);
       expect((await run("compare-players", "ST", "1", ...store)).code).toBe(EXIT_USAGE);
       expect((await run("score", "1", "--limit", "3", ...store)).code).toBe(EXIT_USAGE);
+      expect(
+        (await run("rank", "ST", "--metadata", "meta.json", "--score-mode", "vibes", ...store))
+          .code,
+      ).toBe(EXIT_USAGE);
+      expect((await run("playstyle-evidence", ...store)).code).toBe(EXIT_USAGE);
     });
   });
 });

@@ -3,15 +3,28 @@
  * A lineup's optimality holds only for the settings it was generated with;
  * when locks, exclusions or declarations change afterwards, the UI says so.
  */
-import type { DeclaredClassification, DisplayLineupDto, PreferencesDto } from "../types.js";
+import type {
+  DeclaredClassification,
+  DisplayLineupDto,
+  PreferencesDto,
+  ScoringMode,
+} from "../types.js";
+import { SCORING_MODE_LABEL } from "./format.js";
 
 export function settingsConflicts(
-  lineup: Pick<DisplayLineupDto, "slots" | "formation">,
+  lineup: Pick<DisplayLineupDto, "slots" | "formation"> &
+    Partial<Pick<DisplayLineupDto, "scoringMode">>,
   prefs: Pick<PreferencesDto, "locked" | "excluded" | "positionLocks" | "classifications">,
   runClassifications: Readonly<Record<string, DeclaredClassification>> | null,
   name: (itemId: number) => string,
+  currentScoringMode?: ScoringMode,
 ): string[] {
   const out: string[] = [];
+  const lineupMode = lineup.scoringMode ?? "baseline";
+  if (currentScoringMode !== undefined && currentScoringMode !== lineupMode)
+    out.push(
+      `This lineup was scored in ${SCORING_MODE_LABEL[lineupMode]} mode; the current scoring mode is ${SCORING_MODE_LABEL[currentScoringMode]}. Its scores and edits keep the mode it was generated with.`,
+    );
   const inXi = new Map(lineup.slots.map((s) => [s.itemId, s.slotId]));
   for (const s of lineup.slots)
     if (prefs.excluded.includes(s.itemId))

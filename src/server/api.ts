@@ -11,7 +11,9 @@ import type {
   Manager,
 } from "../chemistry/types.js";
 import type { OptimizationResult, ObjectiveMode } from "../optimizer/types.js";
-import type { PlayerScore } from "../scoring/types.js";
+import type { PlayerScore, ScoringMode } from "../scoring/types.js";
+
+export type { ScoringMode } from "../scoring/types.js";
 import type { PlayerChemistryResult } from "../chemistry/types.js";
 
 export const CLIENT_HEADER = "x-fc27-client";
@@ -128,9 +130,63 @@ export interface CardMetadataDto {
   }[];
 }
 
+/**
+ * How one positional score is built, for display. Every enhanced number states
+ * its evidence: "consistency-checked" provider values (consistent with the
+ * owned card's face attributes, not individually verified), "verified"
+ * mappings, or "inferred" mappings.
+ */
+export interface ScoreBreakdownDto {
+  readonly mode: ScoringMode;
+  readonly position: string;
+  /** Face-attribute score (every mode starts from it). */
+  readonly baseline: number;
+  readonly detailed: {
+    /** applied; not-applied (no usable data: adjustment 0 = reference average); not-in-mode. */
+    readonly status: "applied" | "not-applied" | "not-in-mode";
+    readonly points: number;
+    readonly evidence: "consistency-checked" | null;
+    /** The reference-average offset already included in `points` (null when none). */
+    readonly referenceOffset: number | null;
+    readonly note: string;
+  };
+  readonly playStyles: {
+    readonly status: "applied" | "partial" | "not-applied" | "not-in-mode";
+    readonly points: number;
+    readonly items: readonly {
+      readonly label: string;
+      readonly plus: boolean;
+      readonly points: number;
+      readonly evidence: "verified" | "inferred";
+    }[];
+    /** Points before the cap, when the cap reduced them. */
+    readonly uncapped: number | null;
+    readonly note: string;
+  };
+  /** Components that add nothing in this mode, with the reason (roles, skill moves, …). */
+  readonly notScored: readonly { readonly component: string; readonly reason: string }[];
+  readonly clampAdjustment: number;
+  /** The score this mode ranks by. */
+  readonly final: number;
+  /** Weakest evidence the final score rests on. */
+  readonly evidence: "face-only" | "consistency-checked" | "includes-inferred";
+}
+
 export interface PositionScoreDto {
   readonly position: string;
   readonly score: number;
+  /** Absent in cards stored with results saved before Phase 4B-B. */
+  readonly breakdown?: ScoreBreakdownDto;
+}
+
+/** The frozen reference behind the enhanced modes (see docs/meta-scoring.md). */
+export interface ScoringReferenceSummaryDto {
+  readonly id: string;
+  readonly createdAt: string;
+  readonly snapshotId: string;
+  readonly consistencyCheckedCards: number;
+  readonly inferenceCards: number;
+  readonly inferredPlayStyleMappings: number;
 }
 
 export interface ClubCardDto {
@@ -210,6 +266,9 @@ export interface OverviewDto {
 export interface ClubDto {
   readonly snapshot: SnapshotSummaryDto;
   readonly profileId: string;
+  readonly scoringMode: ScoringMode;
+  /** The reference the enhanced modes use now (null: no metadata to build one). */
+  readonly scoringReference: ScoringReferenceSummaryDto | null;
   readonly cards: readonly ClubCardDto[];
   readonly overview: OverviewDto;
 }
@@ -252,9 +311,16 @@ export interface ProfileDto {
   readonly description: string;
 }
 
+export interface ScoringModeDto {
+  readonly id: ScoringMode;
+  readonly name: string;
+  readonly description: string;
+}
+
 export interface MetaDto {
   readonly formations: readonly FormationDto[];
   readonly profiles: readonly ProfileDto[];
+  readonly scoringModes: readonly ScoringModeDto[];
   readonly ruleset: { readonly id: string; readonly version: string };
 }
 
@@ -276,6 +342,8 @@ export interface OptimizeRequestDto {
   readonly strictChemistry: boolean;
   /** "comparison" runs are persisted but never become the "most recent result". */
   readonly purpose?: "main" | "comparison";
+  /** Absent in results saved before Phase 4B-B: baseline. */
+  readonly scoringMode?: ScoringMode;
 }
 
 export type JobState =
@@ -344,6 +412,8 @@ export interface LineupRequestDto {
   readonly profileId: string;
   readonly objective: ObjectiveMode;
   readonly chemistryWeight: number;
+  /** Default baseline. Evaluated with the current scoring reference. */
+  readonly scoringMode?: ScoringMode;
 }
 
 export interface LineupMetricsDto {
@@ -386,6 +456,9 @@ export interface InspectDto {
   readonly slotId: string;
   readonly position: string;
   readonly score: PlayerScore;
+  /** The same score, laid out for display in the scoring mode used (null when unscored). */
+  readonly breakdown: ScoreBreakdownDto | null;
+  readonly scoringMode: ScoringMode;
   readonly chemistry: PlayerChemistryResult;
   readonly lineup: LineupMetricsDto;
   /** Eligible replacements, strongest first, with whole-squad effects recalculated. */
@@ -431,6 +504,10 @@ export interface DisplayLineupDto {
   readonly objectiveDescription: string;
   readonly profileId: string;
   readonly profileVersion: string;
+  /** Scoring mode of the positional scores (baseline for results before Phase 4B-B). */
+  readonly scoringMode: ScoringMode;
+  /** Scoring reference used by an enhanced mode; null for baseline. */
+  readonly scoringReferenceId: string | null;
   readonly chemistryProvisional: boolean;
   readonly chemistryAssumptions: readonly string[];
   readonly valid: boolean;
@@ -466,6 +543,11 @@ export interface ResultRecordDto {
   readonly settings: OptimizeRequestDto;
   readonly profile: ProfileDto;
   readonly ruleset: { readonly id: string; readonly version: string };
+  /** Scoring mode and the reference it was generated with (kept for every edit and re-evaluation). */
+  readonly scoring: {
+    readonly mode: ScoringMode;
+    readonly reference: ScoringReferenceSummaryDto | null;
+  };
   /** The original solver result, unchanged. */
   readonly result: OptimizationViewDto;
   readonly lineups: readonly ResultLineupDto[];
@@ -484,6 +566,7 @@ export interface ResultSummaryDto {
   readonly savedAt: string;
   readonly snapshotId: string;
   readonly profileName: string;
+  readonly scoringMode: ScoringMode;
   readonly objective: ObjectiveMode;
   readonly minChemistry: number;
   readonly purpose: "main" | "comparison";
@@ -525,6 +608,8 @@ export interface SavedSquadSummaryDto {
   readonly snapshotId: string;
   readonly formationId: string;
   readonly profile: ProfileDto;
+  /** Scoring mode of the saved scores (baseline for squads saved before Phase 4B-B). */
+  readonly scoringMode: ScoringMode;
   readonly ruleset: { readonly id: string; readonly version: string };
   readonly chemistry: number;
   readonly meanPositionalScore: number;

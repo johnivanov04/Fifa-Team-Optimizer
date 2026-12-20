@@ -9,6 +9,7 @@ import { FC27_RULESET } from "../chemistry/rules.js";
 import { toOptimizerCards } from "../optimizer/input.js";
 import { loadHighs, type HighsInstance } from "../optimizer/highs.js";
 import { optimizeLineups } from "../optimizer/optimize.js";
+import { withDetailedReference } from "../scoring/faceModel.js";
 import { getScoringProfile } from "../scoring/profiles.js";
 import type { FromWorker, ToWorker, WorkerData } from "./workerProtocol.js";
 
@@ -48,8 +49,11 @@ port.on("message", (msg: ToWorker) => {
         /* busy */
       }
     }
-    const profile = getScoringProfile(input.profileId);
-    if (!profile) throw new Error(`Unknown scoring profile ${input.profileId}`);
+    const base = getScoringProfile(input.profileId);
+    if (!base) throw new Error(`Unknown scoring profile ${input.profileId}`);
+    const mode = input.scoringMode ?? "baseline";
+    const profile =
+      mode === "baseline" ? base : withDetailedReference(base, input.detailedReference);
     const formations = input.formations.map((f) => getFormation(f.id) ?? f);
     const cards = toOptimizerCards(
       input.players,
@@ -59,12 +63,14 @@ port.on("message", (msg: ToWorker) => {
           { classification: c, basis: "declared" as const },
         ]),
       ),
+      mode === "baseline" || !input.scoringCards ? undefined : new Map(input.scoringCards),
     );
     let lastProgress = 0;
     const result = optimizeLineups({
       cards,
       formations,
       scoringProfile: profile,
+      scoreSource: mode,
       objective:
         input.objective === "balanced"
           ? { mode: "balanced", chemistryWeight: input.chemistryWeight }
