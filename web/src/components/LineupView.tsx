@@ -455,6 +455,7 @@ function SlotPanel({
           manager: lineup.manager,
           profileId: lineup.profileId,
           scoringMode: lineup.scoringMode,
+          ...(lineup.chemistryStylesId ? { chemistryStylesId: lineup.chemistryStylesId } : {}),
           objective: source.settings.objective,
           chemistryWeight: source.settings.chemistryWeight,
           slotId,

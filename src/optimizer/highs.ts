@@ -15,7 +15,7 @@
  */
 import * as highsModule from "highs";
 import type { CompiledProblem, SearchSolution } from "./search.js";
-import { setChemistry } from "./search.js";
+import { assignmentValue } from "./search.js";
 
 type Loader = (typeof highsModule)["default"]["default"];
 export type HighsInstance = Awaited<ReturnType<Loader>>;
@@ -119,6 +119,14 @@ export interface BuiltModel {
   readonly chemCols: ReadonlyMap<number, { chem: number; u: number; zs: number[]; share: number }>;
   readonly rCol: ReadonlyMap<number, number>;
   readonly wCols: readonly { w: number; icon: number; league: number }[];
+  /**
+   * Chemistry-adjusted objective: per card, e[k-1] = [chem ≥ k] (k = 1..3) and
+   * w = x(group) ∧ e[k-1] carrying the score increment at level k.
+   */
+  readonly levelCols: ReadonlyMap<
+    number,
+    { readonly e: readonly number[]; readonly w: readonly { k: number; g: number; col: number }[] }
+  >;
 }
 
 export type ModelOptions = Pick<
@@ -173,7 +181,9 @@ export function buildHighsModel(
       const fixed = lockedSlot !== undefined;
       const card = p.cards[ci];
       const fullBonus = card?.full ? 3 * o.wc : 0;
-      const j = col(s / nSlots + fullBonus, fixed ? 1 : 0, 1, true);
+      // A full-chemistry card always has chemistry 3: its level-3 score is exact.
+      const base = card?.full && p.levels ? (p.levels[3]?.[ci]?.[si] ?? s) : s;
+      const j = col(base / nSlots + fullBonus, fixed ? 1 : 0, 1, true);
       xCols.set(ci, [...(xCols.get(ci) ?? []), { g: gi, col: j }]);
     }
   });
@@ -365,6 +375,74 @@ export function buildHighsModel(
   }
   if (o.minChemistry > 0) addRow(chemTerms, o.minChemistry, INF);
 
+  // Chemistry-adjusted scores. chem is integral (a sum of binary tiers capped
+  // at 3, forced exactly above), so chem = e1 + e2 + e3 with e1 ≥ e2 ≥ e3
+  // makes e_k = [chem ≥ k] exactly. For each level whose score increment
+  // Δ_k(card, group) = levels[k] − levels[k−1] is non-zero somewhere, w(k, g)
+  // ≤ x(g) and Σ_g w(k, g) = e_k give w(k, g) = x(g)·e_k exactly (a card fills
+  // at most one group), so the objective adds Σ_k Δ_k at the card's own level.
+  const levelCols = new Map<number, { e: number[]; w: { k: number; g: number; col: number }[] }>();
+  if (p.levels) {
+    const levels = p.levels;
+    for (const [ci, cc] of chemCols) {
+      const xs = xCols.get(ci) ?? [];
+      const delta = (k: number, g: number): number => {
+        const si = groups[g]?.slots[0] ?? 0;
+        return (levels[k]?.[ci]?.[si] ?? 0) - (levels[k - 1]?.[ci]?.[si] ?? 0);
+      };
+      const active = [1, 2, 3].filter((k) => xs.some((x) => Math.abs(delta(k, x.g)) > 1e-12));
+      if (active.length === 0) continue;
+      const e = [1, 2, 3].map(() => col(0, 0, 1, true));
+      const [e1, e2, e3] = e as [number, number, number];
+      addRow(
+        [
+          [cc.chem, 1],
+          [e1, -1],
+          [e2, -1],
+          [e3, -1],
+        ],
+        0,
+        0,
+      ); // chem = e1 + e2 + e3
+      addRow(
+        [
+          [e2, 1],
+          [e1, -1],
+        ],
+        -INF,
+        0,
+      ); // e2 ≤ e1
+      addRow(
+        [
+          [e3, 1],
+          [e2, -1],
+        ],
+        -INF,
+        0,
+      ); // e3 ≤ e2
+      const w: { k: number; g: number; col: number }[] = [];
+      for (const k of active) {
+        const ek = e[k - 1] ?? 0;
+        const sum: [number, number][] = [[ek, -1]];
+        for (const x of xs) {
+          const wc = col(delta(k, x.g) / nSlots, 0, 1, false);
+          w.push({ k, g: x.g, col: wc });
+          addRow(
+            [
+              [wc, 1],
+              [x.col, -1],
+            ],
+            -INF,
+            0,
+          ); // w ≤ x
+          sum.push([wc, 1]);
+        }
+        addRow(sum, 0, 0); // Σ_g w = e_k
+      }
+      levelCols.set(ci, { e, w });
+    }
+  }
+
   // --- assemble (CSR) ---------------------------------------------------------------
   const starts: number[] = [0];
   const indices: number[] = [];
@@ -393,7 +471,18 @@ export function buildHighsModel(
     },
     integrality,
   };
-  return { model, xCols, groups, groupOfSlot, lockedByPos, zCols, chemCols, rCol, wCols };
+  return {
+    model,
+    xCols,
+    groups,
+    groupOfSlot,
+    lockedByPos,
+    zCols,
+    chemCols,
+    rCol,
+    wCols,
+    levelCols,
+  };
 }
 
 export function solveWithHighs(
@@ -540,10 +629,9 @@ function decode(
     for (const si of g.slots) if (assignment[si] === -1) assignment[si] = free.shift() ?? -1;
   });
   if (assignment.some((ci) => ci < 0) || new Set(assignment).size !== nSlots) return null;
-  const scoreSum = assignment.reduce((n, ci, si) => n + (p.score[ci]?.[si] ?? NaN), 0);
-  if (Number.isNaN(scoreSum)) return null;
-  const chemistry = setChemistry(p, assignment).total;
-  return { assignment, objective: scoreSum / nSlots + wc * chemistry, scoreSum, chemistry };
+  const v = assignmentValue(p, assignment, wc);
+  if (Number.isNaN(v.scoreSum)) return null;
+  return { assignment, ...v };
 }
 
 /**
@@ -556,7 +644,7 @@ export function consistentVector(
   built: BuiltModel,
   assignment: readonly number[],
 ): Float64Array {
-  const { model, xCols, groupOfSlot, zCols, chemCols, rCol, wCols } = built;
+  const { model, xCols, groupOfSlot, zCols, chemCols, rCol, wCols, levelCols } = built;
   const v = new Float64Array(model.numCols);
   for (let j = 0; j < model.numCols; j++) v[j] = model.colLower[j] ?? 0;
   assignment.forEach((ci, si) => {
@@ -609,6 +697,14 @@ export function consistentVector(
     const S = cc.zs.reduce((n, z) => n + (v[z] ?? 0), 0) + cc.share;
     v[cc.u] = S >= 3 ? 1 : 0;
     v[cc.chem] = selected.has(ci) ? Math.min(3, S) : 0;
+  }
+  const slotOf = new Map(assignment.map((ci, si) => [ci, si]));
+  for (const [ci, lc] of levelCols) {
+    const chem = v[chemCols.get(ci)?.chem ?? -1] ?? 0;
+    lc.e.forEach((e, i) => (v[e] = chem >= i + 1 ? 1 : 0));
+    const si = slotOf.get(ci);
+    for (const w of lc.w)
+      v[w.col] = si !== undefined && groupOfSlot[si] === w.g && chem >= w.k ? 1 : 0;
   }
   return v;
 }

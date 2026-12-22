@@ -26,7 +26,15 @@ score _s(c, slot)_ (Phase 4 baseline by default) and the FC 27 chemistry rules
 balanced (default):  mean_slot s(c, slot)  +  w × chem(S) / 33        w = 5 (configurable)
 quality:             mean_slot s(c, slot)                            (w = 0)
 chemistry-first:     mean_slot s(c, slot)  +  1000 × chem(S)          (lexicographic)
+chemistry-adjusted:  mean_slot s_k(c, slot), k = c's own chemistry  (experimental, no w)
 ```
+
+`chemistry-adjusted` (Phase 4C, optional) scores each starter with their
+equipped chemistry style's boosts at their individual chemistry, from a local
+provider table that is not verified in-game. It needs that table, adds no
+chemistry term, and keeps every constraint. See
+[chemistry-adjusted-scoring.md](chemistry-adjusted-scoring.md) for the model and
+the exact MIP and branch-and-bound formulations.
 
 _chem(S)_ is the Phase 3 squad chemistry of the **set** of selected cards. It
 is a squad-level function, never a per-player score. Because every selected

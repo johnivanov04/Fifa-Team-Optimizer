@@ -10,6 +10,7 @@
  */
 import type { FaceAttributes } from "../domain/player.js";
 import type { DetailedAttribute, DetailedAttributes } from "../metadata/model.js";
+import type { AttributeBoost, ChemistryLevel, ChemistryStyle } from "./chemistryStyles.js";
 
 export const SCORING_POSITIONS = [
   "GK",
@@ -177,6 +178,58 @@ export interface ScoringCard {
   readonly heightCm: number | null;
   /** Why a component's input was withheld by the scoring mode (shown instead of "no data"). */
   readonly exclusions?: Readonly<Partial<Record<ComponentId, string>>>;
+  /**
+   * The equipped chemistry style and what its boosts may be applied to. Used
+   * only when a chemistry level is requested (chemistry-adjusted objective).
+   */
+  readonly chemistryStyle?: ChemistryStyleView;
+}
+
+/** A card's equipped chemistry style, resolved against one style table. */
+export interface ChemistryStyleView {
+  readonly tableId: string;
+  readonly maxAttribute: number;
+  /** The owned card's equipped style id (EA `playStyle`), or null when none is recorded. */
+  readonly styleId: number | null;
+  /** Null when the id is not in the table. */
+  readonly style: ChemistryStyle | null;
+  /**
+   * Unboosted detailed attributes the boosts apply to (the engine uses them
+   * only if they reproduce the card's face attributes), or null.
+   */
+  readonly detailed: DetailedAttributes | null;
+  /** Why `detailed` is null. */
+  readonly withheld?: string;
+}
+
+/** A boosted attribute with what one point of it is worth at the scored position. */
+export interface WeightedBoost extends AttributeBoost {
+  /** Points per attribute point in the face-attribute (baseline) score. */
+  readonly baselineWeight: number;
+  /** Points per attribute point in the enriched score (includes the sub-attribute mix). */
+  readonly enrichedWeight: number;
+}
+
+/**
+ * Positional score at one individual chemistry level, with the equipped
+ * style's boosts. Provider-sourced boosts: not verified in-game.
+ */
+export interface ChemistryAdjustment {
+  readonly level: ChemistryLevel;
+  readonly tableId: string | null;
+  readonly styleId: number | null;
+  readonly styleName: string | null;
+  /** Whether the boosts could be evaluated (false: no boost, see `reason`). */
+  readonly applied: boolean;
+  readonly reason: string;
+  readonly boosts: readonly WeightedBoost[];
+  /** Boosted attributes the card has no base value for (not scored, never estimated). */
+  readonly unscored: readonly DetailedAttribute[];
+  readonly baselineDelta: number;
+  readonly enrichedDelta: number;
+  /** Adjusted scores: the unadjusted score plus the delta (enriched clamped to 0-100). */
+  readonly baselineScore: number | null;
+  readonly enrichedScore: number | null;
 }
 
 // --- output --------------------------------------------------------------------
@@ -214,9 +267,10 @@ export interface ScoreComponent {
   /**
    * Which evidence the points rest on: verified data; provider values that pass
    * a consistency check against the owned card (not individually verified);
-   * inferred mappings; or nothing.
+   * inferred mappings; a provider table with no check (chemistry styles); or
+   * nothing.
    */
-  readonly basis: "verified" | "consistency-checked" | "inferred" | "none";
+  readonly basis: "verified" | "consistency-checked" | "inferred" | "provider" | "none";
   readonly detail: string;
   readonly terms: readonly ScoreTerm[];
   /** Upper bound on extra points if unresolved data turned out favourable. */
@@ -264,4 +318,6 @@ export interface PlayerScore {
   readonly components: readonly ScoreComponent[];
   readonly coverage: ScoreCoverage;
   readonly explanation: ScoreExplanation;
+  /** Present when a chemistry level was requested (chemistry-adjusted objective only). */
+  readonly chemistryAdjustment?: ChemistryAdjustment;
 }

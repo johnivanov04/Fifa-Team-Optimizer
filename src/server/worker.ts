@@ -63,7 +63,8 @@ port.on("message", (msg: ToWorker) => {
           { classification: c, basis: "declared" as const },
         ]),
       ),
-      mode === "baseline" || !input.scoringCards ? undefined : new Map(input.scoringCards),
+      // Sent for enhanced modes and for the chemistry-adjusted objective (style views).
+      input.scoringCards ? new Map(input.scoringCards) : undefined,
     );
     let lastProgress = 0;
     const result = optimizeLineups({

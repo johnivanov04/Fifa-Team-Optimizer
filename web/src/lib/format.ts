@@ -104,6 +104,7 @@ export const OBJECTIVE_LABEL = {
   balanced: "Balanced",
   quality: "Maximum quality",
   "chemistry-first": "Maximum chemistry",
+  "chemistry-adjusted": "Chemistry-adjusted (experimental)",
 } as const;
 
 export const SCORING_MODE_LABEL = {

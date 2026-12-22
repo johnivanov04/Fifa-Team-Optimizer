@@ -2,10 +2,19 @@
  * Writes synthetic club export files for the browser tests, plus a synthetic
  * metadata dataset naming two of the small club's cards and giving the other
  * cards consistent detailed attributes and invented PlayStyle names (for the
- * enhanced scoring modes). The web server is already running (Playwright
+ * enhanced scoring modes). The small club's cards carry invented chemistry
+ * styles, and a synthetic chemistry-style table is written for the optional
+ * chemistry-adjusted objective. The web server is already running (Playwright
  * starts it first) but loads metadata lazily, on the first club request.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  ALL_ROUND,
+  GLOVE,
+  STRIKER,
+  syntheticStyleTable,
+  WALL,
+} from "../test/fixtures/chemistryStyles.js";
 import { enhancedMetadata, enhancedRawClub } from "../test/fixtures/enhancedClub.js";
 import { syntheticRawClub } from "../test/fixtures/rawClub.js";
 
@@ -23,6 +32,11 @@ export const NAMED_LEAGUE = "Synthetic Premier Division";
 export default function setup(): void {
   mkdirSync("test-results/e2e-files", { recursive: true });
   const small = enhancedRawClub({ size: 60, seed: 7 });
+  // Equipped chemistry styles (EA's `playStyle` field), invented ids.
+  small.itemData = small.itemData.map((x, i) => ({
+    ...x,
+    playStyle: x["preferredPosition"] === "GK" ? GLOVE : [STRIKER, WALL, ALL_ROUND][i % 3],
+  }));
   writeFileSync(SMALL_CLUB, JSON.stringify(small));
   writeFileSync(LARGE_CLUB, JSON.stringify(syntheticRawClub({ size: 1200, seed: 3 })));
 
@@ -36,6 +50,10 @@ export default function setup(): void {
     verifiedAt: "2026-12-15",
   };
   mkdirSync("test-results/e2e-data/metadata", { recursive: true });
+  writeFileSync(
+    "test-results/e2e-data/chemistry-styles.json",
+    JSON.stringify(syntheticStyleTable(), null, 2),
+  );
   writeFileSync(
     METADATA,
     JSON.stringify({

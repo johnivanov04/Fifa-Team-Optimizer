@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import type { DisplayLineupDto, LineupMetricsDto, ScoringMode } from "../../src/server/api.js";
-import { compareLineups, type CompareSide } from "../../web/src/lib/compare.js";
+import { compareLineups, objectiveVariants, type CompareSide } from "../../web/src/lib/compare.js";
 import { settingsConflicts } from "../../web/src/lib/conflicts.js";
 import { crossMatrix, slotKey } from "../../web/src/lib/crossEval.js";
 
@@ -123,6 +123,42 @@ describe("comparing lineups across scoring modes", () => {
       side("B", lineup("enhanced-experimental", 93)),
     );
     expect(same.scoreDelta).toBeCloseTo(1, 9);
+  });
+
+  it("objective comparisons keep the balanced weight even from the chemistry-adjusted setting", () => {
+    // Regression: the base request built while chemistry-adjusted was selected
+    // has weight 0; the balanced search must still use the configured weight.
+    expect(objectiveVariants(true, 5)).toEqual([
+      { objective: "balanced", chemistryWeight: 5 },
+      { objective: "quality", chemistryWeight: 5 },
+      { objective: "chemistry-first", chemistryWeight: 5 },
+      { objective: "chemistry-adjusted", chemistryWeight: 0 },
+    ]);
+    expect(objectiveVariants(false, 5).map((v) => v.objective)).toEqual([
+      "balanced",
+      "quality",
+      "chemistry-first",
+    ]);
+  });
+
+  it("compares chemistry-adjusted scores only with the same style table", () => {
+    const adj = (id: string | null, score: number): CompareSide => ({
+      ...side("Adjusted", lineup("baseline", score)),
+      objective: "chemistry-adjusted",
+      chemistryWeight: 0,
+      chemistryStylesId: id,
+    });
+    const plain = side("Balanced", lineup("baseline", 89));
+    const mixed = compareLineups(plain, adj("cs-aaaaaaaaaaaa", 90));
+    expect(mixed.scoresComparable).toBe(false);
+    expect(mixed.objectivesComparable).toBe(false);
+    expect(mixed.tradeoff).toMatch(/includes chemistry-style boosts/);
+    expect(
+      compareLineups(adj("cs-aaaaaaaaaaaa", 89), adj("cs-bbbbbbbbbbbb", 90)).scoresComparable,
+    ).toBe(false);
+    const same = compareLineups(adj("cs-aaaaaaaaaaaa", 89), adj("cs-aaaaaaaaaaaa", 90));
+    expect(same.scoresComparable).toBe(true);
+    expect(same.objectiveDelta).toBeCloseTo(1, 9);
   });
 
   it("flags a lineup shown under a different current scoring mode", () => {

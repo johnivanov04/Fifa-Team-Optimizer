@@ -4,6 +4,7 @@
  * parsed as JSON but unvalidated; every method validates its own input.
  */
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getFormation, FORMATIONS } from "../chemistry/formations.js";
 import { FC27_RULESET } from "../chemistry/rules.js";
@@ -19,6 +20,11 @@ import {
   type ScoringReference,
 } from "../enrichment/scoringReference.js";
 import { withDetailedReference } from "../scoring/faceModel.js";
+import {
+  ChemistryStyleTableSchema,
+  styleProblems,
+  type ChemistryStyleTable,
+} from "../scoring/chemistryStyles.js";
 import { scoreBreakdown } from "./scoreBreakdown.js";
 import { isCompleteSnapshot, type ClubSnapshot } from "../snapshots/snapshot.js";
 import { SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
@@ -48,6 +54,7 @@ import type {
   SnapshotsDto,
   StatusDto,
   ScoringReferenceSummaryDto,
+  ChemistryStylesSummaryDto,
 } from "./api.js";
 import { buildCards, buildOverview, loadLocalCatalog, snapshotSummary } from "./club.js";
 import { BusyError, JobManager, type JobManagerOptions, type JobRecord } from "./jobs.js";
@@ -68,6 +75,7 @@ import {
   AppState,
   isValidResultId,
   PreferencesSchema,
+  type ResultScoring,
   type StoredResult,
   type StoredSquad,
 } from "./state.js";
@@ -125,6 +133,27 @@ interface ClubView {
   readonly reference: ScoringReference | null;
   /** The scoring cards the club scores were computed from (shared with lineups and the solver). */
   readonly scoringCards: ReadonlyMap<number, ScoringCard>;
+  /** The chemistry-style table the scoring cards carry (null: none). */
+  readonly styles: ChemistryStyleTable | null;
+}
+
+/** Where the local chemistry-style table is read from (written by `fc27-club chemistry-styles --out`). */
+export const CHEMISTRY_STYLES_FILE = "chemistry-styles.json";
+
+export const NO_CHEMISTRY_STYLES =
+  "The chemistry-adjusted objective needs the local chemistry-style table (data/chemistry-styles.json, " +
+  "created offline with `fc27-club chemistry-styles <saved response> --out data/chemistry-styles.json`). " +
+  "Every other objective is unaffected.";
+
+function stylesSummary(t: ChemistryStyleTable): ChemistryStylesSummaryDto {
+  return {
+    id: t.id,
+    provider: t.source.provider,
+    providerVersion: t.source.providerVersion,
+    retrievedAt: t.source.retrievedAt,
+    styles: t.styles.length,
+    evidence: t.evidence,
+  };
 }
 
 export const SCORING_MODE_INFO: MetaDto["scoringModes"] = [
@@ -158,7 +187,7 @@ function referenceSummary(r: ScoringReference): ScoringReferenceSummaryDto {
   };
 }
 
-function scoringOf(r: StoredResult): { mode: ScoringMode; referenceId: string | null } {
+function scoringOf(r: StoredResult): ResultScoring {
   return r.scoring ?? { mode: "baseline", referenceId: null };
 }
 
@@ -205,6 +234,8 @@ interface JobContext {
   readonly profile: ScoringProfile;
   readonly mode: ScoringMode;
   readonly reference: ScoringReference | null;
+  /** Chemistry-adjusted runs: the frozen style table (null otherwise). */
+  readonly styles: ChemistryStyleTable | null;
   readonly classifications: Declarations;
   view: Promise<OptimizationViewDto> | null;
 }
@@ -261,7 +292,54 @@ export class App {
         highsAvailable: this.jobs.highsInfo.available,
         activeJobId: this.jobs.activeJobId(),
       },
+      chemistryStyles: await this.#localStyles().then(
+        (r) => ("table" in r ? stylesSummary(r.table) : null),
+        () => null,
+      ),
     };
+  }
+
+  /** The local chemistry-style table, validated (fail-closed), or why it is unusable. */
+  async #localStyles(): Promise<{ table: ChemistryStyleTable } | { problem: string }> {
+    let text: string;
+    try {
+      text = await readFile(join(this.#dataDir, CHEMISTRY_STYLES_FILE), "utf8");
+    } catch {
+      return { problem: NO_CHEMISTRY_STYLES };
+    }
+    let data: unknown;
+    try {
+      data = JSON.parse(text) as unknown;
+    } catch {
+      return { problem: "The local chemistry-style table is not valid JSON." };
+    }
+    const parsed = ChemistryStyleTableSchema.safeParse(data);
+    if (!parsed.success) return { problem: "The local chemistry-style table is invalid." };
+    const problems = parsed.data.styles.flatMap((st) => styleProblems(st));
+    if (problems.length > 0)
+      return { problem: `The local chemistry-style table was rejected: ${problems.join("; ")}.` };
+    return { table: parsed.data };
+  }
+
+  /**
+   * The style table for a chemistry-adjusted context: the frozen one a result
+   * names, or else the local table, which is frozen (by content id) on first
+   * use so results never move when the local file changes.
+   */
+  async #chemistryStyles(id?: string | null): Promise<ChemistryStyleTable> {
+    if (id) {
+      const t = await this.state.getChemistryStyles(id);
+      if (!t)
+        throw new HttpError(
+          409,
+          `The chemistry-style table ${id} this lineup was generated with is missing, so it cannot be re-evaluated.`,
+        );
+      return t;
+    }
+    const local = await this.#localStyles();
+    if ("problem" in local) throw new HttpError(409, local.problem);
+    await this.state.saveChemistryStyles(local.table);
+    return local.table;
   }
 
   meta(): MetaDto {
@@ -371,10 +449,18 @@ export class App {
     base: ScoringProfile,
     mode: ScoringMode = "baseline",
     reference: ScoringReference | null = null,
+    styles: ChemistryStyleTable | null = null,
   ): Promise<ClubView> {
     const snapshot = await this.#resolveSnapshot(snapshotId);
     const prefs = await this.state.preferences();
-    const key = JSON.stringify([snapshot.id, base.id, mode, reference?.id ?? null, prefs]);
+    const key = JSON.stringify([
+      snapshot.id,
+      base.id,
+      mode,
+      reference?.id ?? null,
+      styles?.id ?? null,
+      prefs,
+    ]);
     const hit = this.#clubCache.get(key);
     if (hit) return hit;
     if (mode !== "baseline" && !reference)
@@ -389,6 +475,7 @@ export class App {
       prefs,
       mode,
       ...(inferredPlayStyles ? { inferredPlayStyles } : {}),
+      ...(styles ? { chemistryStyles: styles } : {}),
     });
     const view: ClubView = {
       snapshot,
@@ -399,6 +486,7 @@ export class App {
       profile,
       reference,
       scoringCards,
+      styles,
     };
     if (this.#clubCache.size >= 8) this.#clubCache.clear();
     this.#clubCache.set(key, view);
@@ -413,7 +501,14 @@ export class App {
     const profile = this.#profile(profileId);
     const mode = this.#mode(modeParam);
     const reference = await this.#reference(mode);
-    const v = await this.#clubView(snapshotId, profile, mode, reference);
+    const local = await this.#localStyles();
+    const v = await this.#clubView(
+      snapshotId,
+      profile,
+      mode,
+      reference,
+      "table" in local ? local.table : null,
+    );
     return {
       snapshot: snapshotSummary(v.snapshot),
       profileId: profile.id,
@@ -499,6 +594,11 @@ export class App {
 
   async optimize(body: unknown): Promise<JobDto> {
     const req = parse(OptimizeRequestSchema, body);
+    if (req.objective === "chemistry-adjusted" && req.chemistryWeight !== 0)
+      throw new HttpError(
+        400,
+        "The chemistry-adjusted objective has no chemistry weight (chemistry acts through the style boosts); send chemistryWeight 0 and use minChemistry for a requirement.",
+      );
     const profile = this.#profile(req.profileId);
     const formations: Formation[] = req.formationIds.map((id) => {
       const f = getFormation(id);
@@ -514,11 +614,12 @@ export class App {
     const prefs = await this.state.preferences();
     const mode = req.scoringMode;
     const reference = await this.#reference(mode);
+    const styles = req.objective === "chemistry-adjusted" ? await this.#chemistryStyles() : null;
     const scoring =
-      mode === "baseline"
+      mode === "baseline" && !styles
         ? {}
         : await (async () => {
-            const view = await this.#clubView(snapshot.id, profile, mode, reference);
+            const view = await this.#clubView(snapshot.id, profile, mode, reference, styles);
             return {
               scoringMode: mode,
               scoringCards: [...view.scoringCards],
@@ -565,6 +666,7 @@ export class App {
       profile,
       mode,
       reference,
+      styles,
       classifications: { ...prefs.classifications },
       view: null,
     });
@@ -613,7 +715,13 @@ export class App {
   async #buildView(job: JobRecord, ctx: JobContext): Promise<OptimizationViewDto> {
     const result = job.result;
     if (!result) throw new Error("Internal error: no result to view.");
-    const club = await this.#clubView(ctx.snapshotId, ctx.profile, ctx.mode, ctx.reference);
+    const club = await this.#clubView(
+      ctx.snapshotId,
+      ctx.profile,
+      ctx.mode,
+      ctx.reference,
+      ctx.styles,
+    );
     const ids = new Set<number>();
     for (const l of result.lineups) {
       for (const s of l.slots) {
@@ -686,7 +794,11 @@ export class App {
     const formation = getFormation(req.formationId);
     if (!formation) throw new HttpError(400, `Unknown formation "${req.formationId}".`);
     const reference = await this.#reference(req.scoringMode);
-    const club = await this.#clubView(req.snapshotId, base, req.scoringMode, reference);
+    const styles =
+      req.objective === "chemistry-adjusted"
+        ? await this.#chemistryStyles(req.chemistryStylesId ?? null)
+        : null;
+    const club = await this.#clubView(req.snapshotId, base, req.scoringMode, reference, styles);
     const prefs = await this.state.preferences();
     return {
       club,
@@ -699,6 +811,7 @@ export class App {
         scoringMode: club.mode,
         scoringCards: club.scoringCards,
         scoringReferenceId: reference?.id ?? null,
+        chemistryStylesId: styles?.id ?? null,
         objective: req.objective,
         chemistryWeight: req.chemistryWeight,
         nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
@@ -816,7 +929,11 @@ export class App {
       result: view,
       steps: {},
       classifications: ctx.classifications,
-      scoring: { mode: ctx.mode, referenceId: ctx.reference?.id ?? null },
+      scoring: {
+        mode: ctx.mode,
+        referenceId: ctx.reference?.id ?? null,
+        ...(ctx.styles ? { chemistryStylesId: ctx.styles.id } : {}),
+      },
     };
     await this.state.saveResult(stored);
   }
@@ -839,7 +956,12 @@ export class App {
     // The result's own mode and frozen reference, never the current ones.
     const scoring = scoringOf(r);
     const reference = await this.#reference(scoring.mode, scoring.referenceId);
-    const club = await this.#clubView(r.snapshotId, base, scoring.mode, reference);
+    // Chemistry-adjusted results keep their frozen style table; nothing is reinterpreted.
+    const styles =
+      r.settings.objective === "chemistry-adjusted"
+        ? await this.#chemistryStyles(scoring.chemistryStylesId ?? "missing")
+        : null;
+    const club = await this.#clubView(r.snapshotId, base, scoring.mode, reference, styles);
     const prefs = await this.state.preferences();
     return {
       club,
@@ -854,6 +976,7 @@ export class App {
         scoringMode: club.mode,
         scoringCards: club.scoringCards,
         scoringReferenceId: reference?.id ?? null,
+        chemistryStylesId: styles?.id ?? null,
         objective: r.settings.objective,
         chemistryWeight: r.settings.chemistryWeight,
         nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
@@ -910,9 +1033,16 @@ export class App {
   }
 
   async #scoringSummary(r: StoredResult): Promise<ResultRecordDto["scoring"]> {
-    const { mode, referenceId } = scoringOf(r);
+    const { mode, referenceId, chemistryStylesId } = scoringOf(r);
     const ref = referenceId ? await this.state.getReference(referenceId) : null;
-    return { mode, reference: ref ? referenceSummary(ref) : null };
+    const styles = chemistryStylesId
+      ? await this.state.getChemistryStyles(chemistryStylesId)
+      : null;
+    return {
+      mode,
+      reference: ref ? referenceSummary(ref) : null,
+      chemistryStyles: styles ? stylesSummary(styles) : null,
+    };
   }
 
   async results(): Promise<ResultSummaryDto[]> {

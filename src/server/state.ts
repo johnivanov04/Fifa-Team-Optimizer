@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { ScoringReferenceSchema, type ScoringReference } from "../enrichment/scoringReference.js";
 import type { ScoringMode } from "../scoring/types.js";
+import { ChemistryStyleTableSchema, type ChemistryStyleTable } from "../scoring/chemistryStyles.js";
 import type {
   DeclaredClassification,
   EditStepDto,
@@ -69,7 +70,7 @@ const RecentSchema = z.array(
     at: z.string(),
     formationId: z.string().nullable(),
     profileId: z.string(),
-    objective: z.enum(["balanced", "quality", "chemistry-first"]),
+    objective: z.enum(["balanced", "quality", "chemistry-first", "chemistry-adjusted"]),
     status: z.enum([
       "optimal",
       "feasible",
@@ -99,8 +100,23 @@ export interface StoredResult {
   readonly steps: Readonly<Record<string, readonly EditStepDto[]>>;
   /** Declarations in force when the run was submitted (absent in records before 6B audit). */
   readonly classifications?: Readonly<Record<string, DeclaredClassification>>;
-  /** Scoring mode and reference (absent in records before Phase 4B-B: baseline). */
-  readonly scoring?: { readonly mode: ScoringMode; readonly referenceId: string | null };
+  /**
+   * Scoring mode and reference (absent in records before Phase 4B-B: baseline),
+   * plus the frozen chemistry-style table of a chemistry-adjusted run.
+   */
+  readonly scoring?: ResultScoring;
+}
+
+export interface ResultScoring {
+  readonly mode: ScoringMode;
+  readonly referenceId: string | null;
+  /** Chemistry-adjusted objective only (absent otherwise). */
+  readonly chemistryStylesId?: string | null;
+}
+
+const STYLES_ID = /^cs-[0-9a-f]{12}$/;
+export function isValidChemistryStylesId(id: string): boolean {
+  return STYLES_ID.test(id);
 }
 
 const REFERENCE_ID = /^ref-[0-9A-Za-z-]{1,70}$/;
@@ -121,12 +137,32 @@ export class AppState {
   readonly #squadsDir: string;
   readonly #resultsDir: string;
   readonly #referencesDir: string;
+  readonly #stylesDir: string;
 
   constructor(dataDir: string) {
     this.#dir = join(dataDir, "app");
     this.#squadsDir = join(this.#dir, "squads");
     this.#resultsDir = join(this.#dir, "results");
     this.#referencesDir = join(this.#dir, "scoring-references");
+    this.#stylesDir = join(this.#dir, "chemistry-styles");
+  }
+
+  /**
+   * Frozen chemistry-style tables, by content id. Like scoring references they
+   * are never rewritten, so a chemistry-adjusted result is always re-evaluated
+   * with the table it was generated with.
+   */
+  async getChemistryStyles(id: string): Promise<ChemistryStyleTable | null> {
+    if (!isValidChemistryStylesId(id)) return null;
+    const data = await this.#readJson(join(this.#stylesDir, `${id}.json`));
+    const r = ChemistryStyleTableSchema.safeParse(data);
+    return r.success && r.data.id === id ? r.data : null;
+  }
+
+  async saveChemistryStyles(table: ChemistryStyleTable): Promise<void> {
+    if (!isValidChemistryStylesId(table.id)) throw new Error("Invalid chemistry-style table id.");
+    if (await this.getChemistryStyles(table.id)) return; // frozen: never overwritten
+    await this.#writeJson(join(this.#stylesDir, `${table.id}.json`), table);
   }
 
   /**

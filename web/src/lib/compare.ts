@@ -18,6 +18,8 @@ export interface CompareSide {
   readonly scoringMode: ScoringMode;
   /** The frozen reference behind an enhanced mode (null for baseline). */
   readonly scoringReferenceId: string | null;
+  /** Chemistry-adjusted lineups: the frozen style table (null otherwise). */
+  readonly chemistryStylesId?: string | null;
 }
 
 export interface SlotDiff {
@@ -60,13 +62,36 @@ const avg = (xs: readonly number[]) =>
   xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length;
 const fmt = (n: number, d = 2) => `${n > 0 ? "+" : ""}${n.toFixed(d)}`;
 
+/**
+ * The searches of an objective comparison. Each sets its own chemistry
+ * weight: the base request may come from the chemistry-adjusted objective,
+ * whose weight is always 0, and must not leak into the balanced search.
+ */
+export function objectiveVariants(
+  adjustedAvailable: boolean,
+  chemistryWeight: number,
+): { objective: ObjectiveMode; chemistryWeight: number }[] {
+  const modes: ObjectiveMode[] = ["balanced", "quality", "chemistry-first"];
+  if (adjustedAvailable) modes.push("chemistry-adjusted");
+  return modes.map((objective) => ({
+    objective,
+    chemistryWeight: objective === "chemistry-adjusted" ? 0 : chemistryWeight,
+  }));
+}
+
 export function compareLineups(A: CompareSide, B: CompareSide): LineupComparison {
   const a = A.lineup;
   const b = B.lineup;
   const aIds = new Set(a.slots.map((s) => s.itemId));
   const bIds = new Set(b.slots.map((s) => s.itemId));
   const sameFormation = a.formation.id === b.formation.id;
-  const sameMode = A.scoringMode === B.scoringMode && A.scoringReferenceId === B.scoringReferenceId;
+  // Chemistry-adjusted scores include style boosts: comparable only with the same table.
+  const adjA = A.objective === "chemistry-adjusted" ? (A.chemistryStylesId ?? "?") : null;
+  const adjB = B.objective === "chemistry-adjusted" ? (B.chemistryStylesId ?? "?") : null;
+  const sameMode =
+    A.scoringMode === B.scoringMode &&
+    A.scoringReferenceId === B.scoringReferenceId &&
+    adjA === adjB;
   const scoresComparable =
     sameMode && A.profileId === B.profileId && A.profileVersion === B.profileVersion;
   const objectivesComparable =
@@ -105,7 +130,11 @@ export function compareLineups(A: CompareSide, B: CompareSide): LineupComparison
   if (scoreDelta === null && !sameMode) {
     tradeoff =
       `These lineups were scored in different scoring modes (${SCORING_MODE_LABEL[A.scoringMode]} vs ${SCORING_MODE_LABEL[B.scoringMode]}` +
-      (A.scoringMode === B.scoringMode ? ", with different scoring references" : "") +
+      (adjA !== adjB
+        ? ", and only one, or each with a different table, includes chemistry-style boosts"
+        : A.scoringMode === B.scoringMode
+          ? ", with different scoring references"
+          : "") +
       `), so their positional scores are on different scales and are not compared. ` +
       `${B.label} has ${fmt(chemistryDelta, 0)} chemistry and ${fmt(avgRatingDelta, 1)} average OVR relative to ${A.label}.`;
   } else if (scoreDelta === null) {

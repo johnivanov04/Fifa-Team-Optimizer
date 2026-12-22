@@ -573,10 +573,11 @@ describe("input adapter and independence", () => {
   it("scoring modules import no providers, metadata loaders, enrichment or chemistry engine", async () => {
     const dir = join(import.meta.dirname, "..", "src", "scoring");
     const allowed: Record<string, RegExp> = {
-      "engine.ts": /^\.\/(profiles|types|faceModel)\.js$/,
+      "engine.ts": /^\.\/(profiles|types|faceModel|chemistryStyles)\.js$/,
+      "chemistryStyles.ts": /^(zod|\.\.\/metadata\/model\.js)$/,
       "faceModel.ts": /^(\.\/(profiles|types)\.js|\.\.\/(domain\/player|metadata\/model)\.js)$/,
       "profiles.ts": /^(\.\/types\.js|\.\.\/metadata\/model\.js)$/,
-      "types.ts": /^\.\.\/(domain\/player|metadata\/model)\.js$/,
+      "types.ts": /^(\.\.\/(domain\/player|metadata\/model)\.js|\.\/chemistryStyles\.js)$/,
       "lineup.ts": /^(\.\/(engine|types)\.js|\.\.\/chemistry\/types\.js)$/,
     };
     for (const [file, pattern] of Object.entries(allowed)) {

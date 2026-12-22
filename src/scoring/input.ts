@@ -19,13 +19,53 @@
 import type { OwnedPlayer } from "../domain/player.js";
 import type { EnrichedPlayer, Resolved } from "../enrichment/enrich.js";
 import type { CodeResolution } from "../metadata/codes.js";
-import type { CodeRef, ComponentId, ScoringCard, ScoringMode } from "./types.js";
+import { findStyle, type ChemistryStyleTable } from "./chemistryStyles.js";
+import type {
+  ChemistryStyleView,
+  CodeRef,
+  ComponentId,
+  ScoringCard,
+  ScoringMode,
+} from "./types.js";
 
 export interface ScoringInputOptions {
   /** Default "enhanced-conservative". "baseline" ignores the enrichment. */
   readonly mode?: ScoringMode;
   /** code → name of strongly supported inferred PlayStyle mappings (experimental mode). */
   readonly inferredPlayStyles?: ReadonlyMap<number, string>;
+  /**
+   * Chemistry-style table for the chemistry-adjusted objective. The boosts
+   * need the card's unboosted detailed attributes, which are taken from the
+   * enrichment in EVERY mode (in baseline mode they are used for nothing else).
+   */
+  readonly chemistryStyles?: ChemistryStyleTable;
+}
+
+/** The equipped style and the attributes its boosts may apply to (see chemistryStyles.ts). */
+export function chemistryStyleView(
+  owned: OwnedPlayer,
+  enriched: EnrichedPlayer | null,
+  table: ChemistryStyleTable,
+): ChemistryStyleView {
+  const base = {
+    tableId: table.id,
+    maxAttribute: table.maxAttribute,
+    styleId: owned.chemistryStyleId,
+    style: findStyle(table, owned.chemistryStyleId),
+  };
+  if (!enriched) return { ...base, detailed: null, withheld: "No local metadata for this card." };
+  if (enriched.itemId !== owned.itemId)
+    throw new RangeError("Enrichment belongs to a different item.");
+  const d = enriched.fields.detailedAttributes;
+  if (enriched.modifiedFromReference || d.status !== "verified")
+    return {
+      ...base,
+      detailed: null,
+      withheld: enriched.modifiedFromReference
+        ? "Owned card differs from its reference (Evolution, update or stale data); reference attributes withheld."
+        : "No detailed attributes for this exact card version.",
+    };
+  return { ...base, detailed: d.value };
 }
 
 function verifiedValue<T>(r: Resolved<T> | undefined): T | null {
@@ -90,5 +130,8 @@ export function toScoringCard(
     weakFoot: verifiedValue(e?.fields.weakFoot),
     heightCm: null,
     ...(Object.keys(exclusions).length > 0 ? { exclusions } : {}),
+    ...(options.chemistryStyles
+      ? { chemistryStyle: chemistryStyleView(owned, enriched ?? null, options.chemistryStyles) }
+      : {}),
   };
 }

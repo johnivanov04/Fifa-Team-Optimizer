@@ -9,7 +9,7 @@
  */
 import { useMemo, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
-import type { CompareSide } from "../lib/compare.js";
+import { objectiveVariants, type CompareSide } from "../lib/compare.js";
 import { fmt1, fmt2, fmt3, OBJECTIVE_LABEL } from "../lib/format.js";
 import { follow, toRequest } from "../lib/jobs.js";
 import { useStore } from "../store.js";
@@ -43,6 +43,7 @@ export function candidatesOf(record: ResultRecordDto, prefix: string): Candidate
     chemistryWeight: record.settings.chemistryWeight,
     scoringMode: record.scoring.mode,
     scoringReferenceId: record.scoring.reference?.id ?? null,
+    chemistryStylesId: record.scoring.chemistryStyles?.id ?? null,
   };
   for (const l of record.lineups) {
     const tag = record.lineups.length > 1 ? ` #${String(l.rank)}` : "";
@@ -66,7 +67,7 @@ export function Compare({
   disabled: boolean;
   record: ResultRecordDto | null;
 }) {
-  const { settings, prefs, snapshotId, meta, refreshResults } = useStore();
+  const { settings, prefs, snapshotId, meta, refreshResults, status } = useStore();
   const [kind, setKind] = useState<Kind>("objectives");
   const [ranKind, setRanKind] = useState<Kind | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
@@ -84,11 +85,9 @@ export function Compare({
     patch: Partial<OptimizeRequestDto>;
   }[] => {
     if (kind === "objectives")
-      return (["balanced", "quality", "chemistry-first"] as const).map((o) => ({
-        key: o,
-        label: OBJECTIVE_LABEL[o],
-        patch: { objective: o },
-      }));
+      return objectiveVariants(status?.chemistryStyles != null, settings.chemistryWeight).map(
+        (patch) => ({ key: patch.objective, label: OBJECTIVE_LABEL[patch.objective], patch }),
+      );
     if (kind === "modes")
       return (meta?.scoringModes ?? []).map((m) => ({
         key: m.id,
@@ -100,7 +99,7 @@ export function Compare({
       label: p.name,
       patch: { profileId: p.id },
     }));
-  }, [kind, meta]);
+  }, [kind, meta, status, settings.chemistryWeight]);
 
   const run = async () => {
     if (!prefs) return;
@@ -208,7 +207,7 @@ export function Compare({
     >
       <p className="muted small">
         {kind === "objectives"
-          ? "Runs balanced, maximum-quality and maximum-chemistry searches with your other settings (one lineup each)."
+          ? `Runs balanced, maximum-quality and maximum-chemistry${status?.chemistryStyles ? " and experimental chemistry-adjusted" : ""} searches with your other settings (one lineup each).`
           : kind === "modes"
             ? "Runs one search per scoring mode with your other settings, then scores every recommended XI under every mode."
             : "Runs one balanced search per tactical profile. Each profile scores players with its own weights."}{" "}

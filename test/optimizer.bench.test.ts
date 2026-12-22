@@ -12,6 +12,53 @@ import { optimizeLineups } from "../src/optimizer/optimize.js";
 import type { OptimizeRequest, OptimizerCard, SolverChoice } from "../src/optimizer/types.js";
 import { request } from "./fixtures/optimizer.js";
 import { syntheticClub } from "./fixtures/syntheticClub.js";
+import { findStyle } from "../src/scoring/chemistryStyles.js";
+import {
+  ALL_ROUND,
+  GLOVE,
+  STRIKER,
+  syntheticStyleTable,
+  WALL,
+} from "./fixtures/chemistryStyles.js";
+import { consistentDetailed } from "./fixtures/enhancedClub.js";
+
+/** Synthetic styles and unboosted detail on every card (10% without detail). */
+function styledClub(size: number, seed: number): OptimizerCard[] {
+  const table = syntheticStyleTable();
+  return syntheticClub(size, seed).map((c, i) => {
+    const f = c.scoring.face;
+    const detailed =
+      i % 10 === 9
+        ? null
+        : f.kind === "outfield"
+          ? consistentDetailed(
+              [f.pace, f.shooting, f.passing, f.dribbling, f.defending, f.physical],
+              3,
+            )
+          : {
+              gkDiving: f.diving,
+              gkHandling: f.handling,
+              gkKicking: f.kicking,
+              gkReflexes: f.reflexes,
+              gkPositioning: f.positioning,
+            };
+    const styleId =
+      f.kind === "goalkeeper" ? GLOVE : ([STRIKER, WALL, ALL_ROUND][i % 3] ?? STRIKER);
+    return {
+      ...c,
+      scoring: {
+        ...c.scoring,
+        chemistryStyle: {
+          tableId: table.id,
+          maxAttribute: table.maxAttribute,
+          styleId,
+          style: findStyle(table, styleId),
+          detailed,
+        },
+      },
+    };
+  });
+}
 
 const ON = process.env["BENCH"] === "1";
 const OUT = process.env["BENCH_OUT"];
@@ -98,6 +145,28 @@ describe.runIf(ON)("optimizer benchmarks", () => {
                 budget,
                 {},
               );
+            }
+          }
+        }
+      }
+    },
+    24 * 60 * 60 * 1000,
+  );
+
+  it(
+    "chemistry-adjusted objective vs balanced, 100/500/1000 cards",
+    () => {
+      const sizes = (process.env["BENCH_ADJ_SIZES"] ?? "100,500,1000").split(",").map(Number);
+      for (const size of sizes) {
+        for (const seed of [1, 2]) {
+          const cards = styledClub(size, size * 10 + seed);
+          for (const budget of scenarioBudgets) {
+            for (const solver of solvers) {
+              const name = `styled-${String(size)}-s${String(seed)}`;
+              bench(name, cards, "balanced", solver, budget, {});
+              bench(name, cards, "chemistry-adjusted", solver, budget, {
+                objective: { mode: "chemistry-adjusted" },
+              });
             }
           }
         }

@@ -37,7 +37,14 @@ export type ObjectiveMode =
   /** Positional quality only (w = 0). */
   | "quality"
   /** Maximize chemistry first, then positional quality (lexicographic). */
-  | "chemistry-first";
+  | "chemistry-first"
+  /**
+   * EXPERIMENTAL. Mean chemistry-adjusted positional score: each starter is
+   * scored with its equipped chemistry style's boosts at its own chemistry
+   * (provider table, not verified in-game). No separate chemistry term
+   * (weight 0); a minimum chemistry remains a hard constraint.
+   */
+  | "chemistry-adjusted";
 
 /** "exclude": no loan cards (default). "active": loans with matches or time left. */
 export type OptimizerLoanPolicy = "exclude" | "active";
@@ -162,6 +169,20 @@ export interface SlotResult {
   readonly coverageRatio: number;
   readonly why: string;
   readonly alternative: AlternativeComparison | null;
+  /** Chemistry-adjusted objective only: how `positionalScore` was reached. */
+  readonly chemistryAdjustment: SlotChemistryAdjustment | null;
+}
+
+export interface SlotChemistryAdjustment {
+  /** The positional score without chemistry-style boosts. */
+  readonly unadjusted: number;
+  /** positionalScore − unadjusted. */
+  readonly delta: number;
+  readonly styleId: number | null;
+  readonly styleName: string | null;
+  /** Whether the boosts could be evaluated for this card (false: no boost, see reason). */
+  readonly applied: boolean;
+  readonly reason: string;
 }
 
 export interface RecommendedLineup {
@@ -181,6 +202,8 @@ export interface RecommendedLineup {
   readonly profileId: string;
   readonly profileVersion: string;
   readonly scoreSource: ScoreSource;
+  /** The chemistry-style table behind a chemistry-adjusted lineup (null otherwise). */
+  readonly chemistryStyleTableId: string | null;
   /** "optimal": best under the model given the constraints and earlier alternatives. */
   readonly optimality: "optimal" | "feasible";
   readonly chemistryProvisional: boolean;

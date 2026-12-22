@@ -187,6 +187,51 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
           <ScoreBreakdown b={card.bestScore.breakdown} />
         </>
       )}
+      {card.chemistryStyle && (
+        <>
+          <h4 className="detail-h small">
+            Chemistry style <Badge tone="warn">experimental</Badge>
+          </h4>
+          <p className="small">
+            Equipped:{" "}
+            <strong>
+              {card.chemistryStyle.name ??
+                (card.chemistryStyle.id === null
+                  ? "none recorded"
+                  : `unknown style #${String(card.chemistryStyle.id)}`)}
+            </strong>
+            . {card.chemistryStyle.scorable ? "" : card.chemistryStyle.reason}
+          </p>
+          {card.bestScore?.chemistryLevels && (
+            <table className="mini-table" aria-label="Score by individual chemistry">
+              <thead>
+                <tr>
+                  <th scope="col">{card.bestScore.position} at chemistry</th>
+                  {card.bestScore.chemistryLevels.map((_, k) => (
+                    <th key={k} scope="col">
+                      {k}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Score</th>
+                  {card.bestScore.chemistryLevels.map((v, k) => (
+                    <td key={k} className="num">
+                      {fmt1(v)}
+                    </td>
+                  ))}
+                </tr>
+              </tbody>
+            </table>
+          )}
+          <p className="muted small">
+            Used only by the chemistry-adjusted objective. Boosts come from a provider table, not
+            verified in-game; a card without checked detailed attributes gets none.
+          </p>
+        </>
+      )}
 
       <h3 className="detail-h">PlayStyles and Roles</h3>
       <Codes title="PlayStyles" codes={card.playStyles} />

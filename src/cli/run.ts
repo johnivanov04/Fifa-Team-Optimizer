@@ -35,6 +35,15 @@ import {
   type RankBy,
 } from "../scoring/engine.js";
 import { toScoringCard } from "../scoring/input.js";
+import {
+  ChemistryStyleTableSchema,
+  styleProblems,
+  type ChemistryStyleTable,
+} from "../scoring/chemistryStyles.js";
+import { convertChemistryStyles } from "../metadata/datafluxor/chemistryStyles.js";
+
+/** Where `chemistry-styles --out` usually writes the local table (git-ignored; read by the web app). */
+export const DEFAULT_CHEMISTRY_STYLES_PATH = "data/chemistry-styles.json";
 import { withDetailedReference } from "../scoring/faceModel.js";
 import { evaluateLineup } from "../scoring/lineup.js";
 import {
@@ -152,6 +161,7 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club score-coverage [options]
        fc27-club playstyle-evidence --metadata <file> [options]
        fc27-club scoring-reference --metadata <file> [--out <file>] [options]
+       fc27-club chemistry-styles <response-or-table.json> [--out <file>] [--json]
        fc27-club optimize [options]
        fc27-club import-plan [options]
        fc27-club datafluxor-import [options]
@@ -181,6 +191,10 @@ Commands:
                    (needs --metadata; --out <file> writes it).
   playstyle-evidence  Show inferred PlayStyle code mappings and their evidence
                    (needs --metadata). Offline; nothing is verified by it.
+  chemistry-styles Validate a chemistry-style table, or convert a saved
+                   DataFluxor chemistry-styles response into one (--out
+                   writes it, e.g. ${DEFAULT_CHEMISTRY_STYLES_PATH}).
+                   Provider data, not verified in-game. Offline.
   optimize    Find the best starting XI(s) for the snapshot's cards.
   import-plan Estimate the DataFluxor requests a metadata import of the
               snapshot's cards would need, and show the license gate.
@@ -233,7 +247,14 @@ Optimize options:
   --all-formations         Every verified formation (with --allow-unverified:
                            every registered formation).
   --allow-unverified       Permit formations whose layout is not verified.
-  --objective <mode>       balanced | quality | chemistry-first (default balanced).
+  --objective <mode>       balanced | quality | chemistry-first |
+                           chemistry-adjusted (default balanced).
+                           chemistry-adjusted (EXPERIMENTAL) scores each
+                           starter with its equipped chemistry style's
+                           boosts at its own chemistry; no chemistry weight.
+                           Needs --metadata and --chemistry-styles.
+  --chemistry-styles <f>   (optimize) Chemistry-style table for
+                           chemistry-adjusted (see chemistry-styles).
   --chemistry-weight <w>   Weight w in mean + w × chemistry / 33 (default 5).
   --min-chemistry <n>      Required squad chemistry, 0-33 (default 0).
   --count <n>              Lineups to return (default 5).
@@ -310,6 +331,7 @@ type Command =
   | "score-coverage"
   | "playstyle-evidence"
   | "scoring-reference"
+  | "chemistry-styles"
   | "optimize"
   | "import-plan"
   | "datafluxor-import";
@@ -398,6 +420,7 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   ],
   "playstyle-evidence": ["store", "snapshot", "metadata", "json"],
   "scoring-reference": ["store", "snapshot", "metadata", "out", "json"],
+  "chemistry-styles": ["out", "json"],
   optimize: [
     "store",
     "snapshot",
@@ -425,6 +448,7 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "time-limit",
     "explain",
     "solver",
+    "chemistry-styles",
   ],
   "import-plan": [
     "store",
@@ -503,6 +527,7 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         "score-source": { type: "string" },
         "score-mode": { type: "string" },
         reference: { type: "string" },
+        "chemistry-styles": { type: "string" },
         out: { type: "string" },
         "time-limit": { type: "string" },
         explain: { type: "boolean" },
@@ -660,6 +685,9 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
           json,
           io,
         );
+      case "chemistry-styles":
+        requireArgs(args, 1, "chemistry-styles takes one file");
+        return await runChemistryStyles(args[0] ?? "", values.out, json, io);
       case "playstyle-evidence":
         requireArgs(args, 0, "playstyle-evidence takes options only");
         return await runPlayStyleEvidence(
@@ -1215,6 +1243,7 @@ interface OptimizeValues {
   readonly "time-limit"?: string | undefined;
   readonly explain?: boolean | undefined;
   readonly solver?: string | undefined;
+  readonly "chemistry-styles"?: string | undefined;
 }
 
 function itemIdArg(text: string, flag: string): number {
@@ -1266,9 +1295,17 @@ async function runOptimize(
   io: CliIO,
 ): Promise<number> {
   const objective = v.objective ?? "balanced";
-  if (!["balanced", "quality", "chemistry-first"].includes(objective)) {
-    throw new UsageError('--objective must be "balanced", "quality" or "chemistry-first".');
+  if (!["balanced", "quality", "chemistry-first", "chemistry-adjusted"].includes(objective)) {
+    throw new UsageError(
+      '--objective must be "balanced", "quality", "chemistry-first" or "chemistry-adjusted".',
+    );
   }
+  const adjusted = objective === "chemistry-adjusted";
+  const stylesFile = v["chemistry-styles"];
+  if (adjusted && stylesFile === undefined)
+    throw new UsageError("--objective chemistry-adjusted needs --chemistry-styles <file>.");
+  if (!adjusted && stylesFile !== undefined)
+    throw new UsageError("--chemistry-styles applies only to --objective chemistry-adjusted.");
   const loans = v.loans ?? "exclude";
   if (loans !== "exclude" && loans !== "active")
     throw new UsageError('--loans must be "exclude" or "active".');
@@ -1288,8 +1325,14 @@ async function runOptimize(
   const metadataFiles = v.metadata ?? [];
   if (enhanced && metadataFiles.length === 0)
     throw new UsageError(`--score-source ${scoreSource} needs --metadata <file>.`);
-  if (!enhanced && metadataFiles.length > 0)
-    throw new UsageError("--metadata applies only to the enhanced score sources.");
+  if (adjusted && metadataFiles.length === 0)
+    throw new UsageError(
+      "--objective chemistry-adjusted needs --metadata <file> (boosts apply to detailed attributes).",
+    );
+  if (!enhanced && !adjusted && metadataFiles.length > 0)
+    throw new UsageError(
+      "--metadata applies only to the enhanced score sources and the chemistry-adjusted objective.",
+    );
   const weightText = v["chemistry-weight"];
   let chemistryWeight: number | undefined;
   if (weightText !== undefined) {
@@ -1297,7 +1340,11 @@ async function runOptimize(
     if (!/^\d+(\.\d+)?$/.test(weightText))
       throw new UsageError("--chemistry-weight must be a non-negative number.");
     if (objective !== "balanced")
-      throw new UsageError("--chemistry-weight applies only to --objective balanced.");
+      throw new UsageError(
+        adjusted
+          ? "--chemistry-weight does not apply to chemistry-adjusted: chemistry acts through the style boosts, so a weight would count it twice."
+          : "--chemistry-weight applies only to --objective balanced.",
+      );
   }
   const timeLimit = optionalCount(v["time-limit"], "--time-limit") ?? DEFAULT_TIME_LIMIT_S;
   const solver = v.solver ?? DEFAULT_SOLVER;
@@ -1335,12 +1382,30 @@ async function runOptimize(
   }
 
   const snapshot = await store.resolve(v.snapshot ?? "latest");
+  let styles: ChemistryStyleTable | undefined;
+  if (stylesFile !== undefined) {
+    const loaded = await readChemistryStyleTable(stylesFile, io);
+    if ("exitCode" in loaded) return loaded.exitCode;
+    styles = loaded.table;
+  }
   let modeCards: ReadonlyMap<number, ScoringCard> | undefined;
   if (enhanced) {
-    const built = await scoringCards(snapshot, metadataFiles, io, scoreSource, v.reference);
+    const built = await scoringCards(snapshot, metadataFiles, io, scoreSource, v.reference, styles);
     if ("exitCode" in built) return built.exitCode;
     modeCards = new Map(built.cards.map((c) => [c.itemId ?? -1, c]));
     profile = withDetailedReference(profile, built.reference?.detailed);
+  } else if (styles) {
+    // Baseline (or rating) scores with the style view: the enrichment supplies
+    // only the attributes the boosts apply to.
+    const loaded = await enrichedWithInference(snapshot, metadataFiles, io);
+    if ("exitCode" in loaded) return loaded.exitCode;
+    const table = styles;
+    modeCards = new Map(
+      snapshot.players.map((p, i) => [
+        p.itemId,
+        toScoringCard(p, loaded.enriched[i] ?? null, { mode: "baseline", chemistryStyles: table }),
+      ]),
+    );
   }
   const cards = toOptimizerCards(snapshot.players, declared, modeCards);
   let highs: HighsInstance | undefined;
@@ -1480,6 +1545,7 @@ async function scoringCards(
   io: CliIO,
   mode: EnhancedMode = "enhanced-conservative",
   referenceFile?: string,
+  styles?: ChemistryStyleTable,
 ): Promise<{ cards: ScoringCard[]; reference: ScoringReference | null } | { exitCode: number }> {
   const loaded = await enrichedWithInference(snapshot, metadata, io);
   if ("exitCode" in loaded) return loaded;
@@ -1516,9 +1582,100 @@ async function scoringCards(
     );
   }
   return {
-    cards: scoringCardsFor(snapshot.players, loaded.enriched, mode, reference),
+    cards: scoringCardsFor(snapshot.players, loaded.enriched, mode, reference, styles),
     reference,
   };
+}
+
+/** Reads a chemistry-style table file (as written by `chemistry-styles --out`). */
+async function readChemistryStyleTable(
+  file: string,
+  io: CliIO,
+): Promise<{ table: ChemistryStyleTable } | { exitCode: number }> {
+  let data: unknown;
+  try {
+    data = JSON.parse(await io.readFile(file)) as unknown;
+  } catch (err) {
+    io.stderr(`Cannot read chemistry-style table: ${errorMessage(err)}\n`);
+    return { exitCode: EXIT_USAGE };
+  }
+  const parsed = ChemistryStyleTableSchema.safeParse(data);
+  if (!parsed.success) {
+    io.stderr(
+      "Invalid chemistry-style table (convert a saved response with `chemistry-styles <file> --out <table>`).\n",
+    );
+    return { exitCode: EXIT_USAGE };
+  }
+  const problems = parsed.data.styles.flatMap((st) =>
+    styleProblems(st).map((x) => `${st.name}: ${x}`),
+  );
+  if (problems.length > 0) {
+    io.stderr(`Chemistry-style table rejected: ${problems.join("; ")}.\n`);
+    return { exitCode: EXIT_USAGE };
+  }
+  return { table: parsed.data };
+}
+
+async function runChemistryStyles(
+  file: string,
+  out: string | undefined,
+  json: boolean,
+  io: CliIO,
+): Promise<number> {
+  let data: unknown;
+  try {
+    data = JSON.parse(await io.readFile(file)) as unknown;
+  } catch (err) {
+    io.stderr(`Cannot read ${file}: ${errorMessage(err)}\n`);
+    return EXIT_USAGE;
+  }
+  let table: ChemistryStyleTable;
+  let notes: readonly string[] = [];
+  const asTable = ChemistryStyleTableSchema.safeParse(data);
+  if (asTable.success) {
+    table = asTable.data;
+  } else {
+    // A saved response: { at, json: <provider body> } (as the importer saves it) or the body itself.
+    const envelope =
+      typeof data === "object" && data !== null && "json" in data
+        ? (data as { json: unknown; at?: unknown })
+        : null;
+    const retrievedAt =
+      envelope && typeof envelope.at === "string" ? envelope.at : "unknown (not in the file)";
+    const converted = convertChemistryStyles(envelope ? envelope.json : data, retrievedAt);
+    if (!converted.ok) {
+      io.stderr(`Chemistry-style table rejected:\n  ${converted.problems.join("\n  ")}\n`);
+      return EXIT_IMPORT_ERRORS;
+    }
+    table = converted.table;
+    notes = converted.notes;
+  }
+  const problems = table.styles.flatMap((st) => styleProblems(st).map((x) => `${st.name}: ${x}`));
+  if (problems.length > 0) {
+    io.stderr(`Chemistry-style table rejected:\n  ${problems.join("\n  ")}\n`);
+    return EXIT_IMPORT_ERRORS;
+  }
+  const text = JSON.stringify(table, null, 2) + "\n";
+  if (out !== undefined) {
+    if (!io.writeFile) throw new UsageError("Writing files is not supported here.");
+    await io.writeFile(out, text);
+  }
+  if (json) {
+    io.stdout(text);
+    return EXIT_OK;
+  }
+  const kinds = (k: "outfield" | "goalkeeper") => table.styles.filter((st) => st.kind === k).length;
+  io.stdout(
+    [
+      `Chemistry-style table ${table.id}${out === undefined ? "" : ` written to ${out}`}`,
+      `  Source: ${table.source.provider} ${table.source.endpoint} (version ${String(table.source.providerVersion ?? "?")}, updated ${table.source.providerUpdatedAt ?? "?"}, retrieved ${table.source.retrievedAt})`,
+      `  Evidence: provider data, NOT verified in-game.`,
+      `  Styles: ${String(table.styles.length)} (${String(kinds("outfield"))} outfield, ${String(kinds("goalkeeper"))} goalkeeper); attribute cap ${String(table.maxAttribute)}.`,
+      ...notes.map((n) => `  ${n}`),
+      "",
+    ].join("\n"),
+  );
+  return EXIT_OK;
 }
 
 async function runScoringReference(

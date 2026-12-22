@@ -13,7 +13,8 @@ import type {
   StartingLineup,
 } from "../chemistry/types.js";
 import { validateLineup } from "../chemistry/validate.js";
-import { scorePlayer } from "../scoring/engine.js";
+import { adjustedModeScore, scorePlayer } from "../scoring/engine.js";
+import { CHEMISTRY_LEVELS } from "../scoring/chemistryStyles.js";
 import { SCORING_POSITIONS, type ScoringPosition } from "../scoring/types.js";
 import {
   branchAndBound,
@@ -32,6 +33,7 @@ import type {
   OptimizerCard,
   RecommendedLineup,
   SearchStats,
+  SlotChemistryAdjustment,
   SlotResult,
   OptimizationResult,
   SolverUsed,
@@ -82,6 +84,13 @@ function objectiveWeight(req: OptimizeRequest): {
         wc: LEXICOGRAPHIC_WEIGHT,
         w: null,
         description: `chemistry first, then positional quality (objective = mean + ${String(LEXICOGRAPHIC_WEIGHT)} × chemistry)`,
+      };
+    case "chemistry-adjusted":
+      return {
+        wc: 0,
+        w: 0,
+        description:
+          "mean chemistry-adjusted positional score (EXPERIMENTAL: provider chemistry-style boosts at each player's chemistry, not verified in-game; no separate chemistry term)",
       };
     case "balanced": {
       const w = req.objective.chemistryWeight ?? DEFAULT_CHEMISTRY_WEIGHT;
@@ -155,6 +164,23 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
   const w = req.objective.chemistryWeight;
   if (w !== undefined && (!Number.isFinite(w) || w < 0))
     problems.push("Chemistry weight must be a non-negative number.");
+  const adjusted = req.objective.mode === "chemistry-adjusted";
+  if (adjusted) {
+    // Boosted scores already reward chemistry; a chemistry term would count it twice.
+    if (w !== undefined && w !== 0)
+      problems.push(
+        "The chemistry-adjusted objective has no chemistry weight (chemistry acts through the boosts); use --min-chemistry for a chemistry requirement.",
+      );
+    if (req.scoreSource === "rating")
+      problems.push("The chemistry-adjusted objective needs positional scores, not ratings.");
+    const tables = new Set(req.cards.flatMap((c) => c.scoring.chemistryStyle?.tableId ?? []));
+    if (tables.size === 0)
+      problems.push(
+        "The chemistry-adjusted objective needs a local chemistry-style table; none is attached to the cards.",
+      );
+    if (tables.size > 1)
+      problems.push("The cards carry different chemistry-style tables; use one table.");
+  }
   if (req.formations.length === 0) problems.push("No formation selected.");
   const solverChoice = req.solver ?? "auto";
   if (solverChoice === "highs" && req.highs === undefined) {
@@ -256,6 +282,26 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
     scoreCache.set(k, v);
     return v;
   };
+  const scoringMode = scoreSource === "rating" ? "baseline" : scoreSource;
+  const levelCache = new Map<string, readonly number[] | null>();
+  /** Scores at chemistry 0-3 (chemistry-adjusted objective); [0] equals scoreFor. */
+  const levelsFor = (card: OptimizerCard, position: string): readonly number[] | null => {
+    if (scoreFor(card, position) === null || !SCORING.has(position)) return null;
+    const k = `${String(card.itemId)}|${position}`;
+    const hit = levelCache.get(k);
+    if (hit !== undefined) return hit;
+    const v = CHEMISTRY_LEVELS.map(
+      (level) =>
+        adjustedModeScore(
+          scorePlayer(card.scoring, position as ScoringPosition, req.scoringProfile, {
+            chemistryLevel: level,
+          }),
+          scoringMode,
+        ) ?? NaN,
+    );
+    levelCache.set(k, v);
+    return v;
+  };
 
   const searches: SearchStats[] = [];
   const found: {
@@ -288,7 +334,9 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
         nationId: c.chemistry.nationId,
         contributions: contributions(c, req.ruleset),
         scoreFor: (pos) => scoreFor(c, pos),
+        ...(adjusted ? { levelsFor: (pos: string) => levelsFor(c, pos) } : {}),
       })),
+      adjusted,
       ruleset: req.ruleset,
       affiliations: req.affiliations ?? [],
       manager,
@@ -522,7 +570,7 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
 
     // auto: HiGHS when loaded, except for the pure positional objective, where
     // branch-and-bound proves optimality as fast or faster (Phase 5B benchmarks).
-    const pureQuality = wc === 0 && minChem === 0;
+    const pureQuality = wc === 0 && minChem === 0 && !adjusted;
     const wantHighs =
       solverChoice === "highs" ||
       (solverChoice === "auto" && req.highs !== undefined && !pureQuality);
@@ -611,6 +659,7 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
       scoreFor,
       pool,
       f.complete && everyFirstProven,
+      adjusted ? levelsFor : null,
     ),
   );
   if (found.length < count && allComplete && found.length > 0) {
@@ -681,6 +730,7 @@ function buildLineup(
   scoreFor: (c: OptimizerCard, pos: string) => number | null,
   pool: readonly OptimizerCard[],
   complete: boolean,
+  levelsFor: ((c: OptimizerCard, pos: string) => readonly number[] | null) | null,
 ): RecommendedLineup {
   const { formation, manager, sol } = f;
   const cards = sol.assignment.map((ci) => at(pool, ci));
@@ -693,10 +743,29 @@ function buildLineup(
     );
   }
   const nSlots = formation.slots.length;
-  const scores = cards.map((c, i) => scoreFor(c, formation.slots[i]?.position ?? "") ?? 0);
+  /** A card's score in a position at a chemistry level (the plain score without levels). */
+  const scoreAtLevel = (c: OptimizerCard, pos: string, level: number): number | null =>
+    levelsFor ? (levelsFor(c, pos)?.[level] ?? null) : scoreFor(c, pos);
+  // Each starter at the chemistry the Phase 3 ENGINE gives it (independent of the solver).
+  const scores = cards.map(
+    (c, i) =>
+      scoreAtLevel(c, formation.slots[i]?.position ?? "", chem.players[i]?.points ?? 0) ?? 0,
+  );
   const mean = scores.reduce((a, b) => a + b, 0) / nSlots;
   const objectiveOf = (m: number, ch: number) => m + wc * ch;
   const objective = objectiveOf(mean, chem.total);
+  if (Math.abs(objective - sol.objective) > 1e-6) {
+    throw new Error(
+      `Internal error: solver objective ${String(sol.objective)} ≠ recalculated ${String(objective)} for ${formation.id}.`,
+    );
+  }
+  /** Mean score of a lineup with every starter at its engine chemistry. */
+  const meanOf = (xs: readonly OptimizerCard[], c: ReturnType<typeof calculateChemistry>) =>
+    xs.reduce(
+      (n, x, j) =>
+        n + (scoreAtLevel(x, formation.slots[j]?.position ?? "", c.players[j]?.points ?? 0) ?? 0),
+      0,
+    ) / nSlots;
   const validation = validateLineup(lineup, {
     loanPolicy: (req.loanPolicy ?? "exclude") === "exclude" ? "disallow" : "allow-active",
     nowEpochSeconds: req.nowEpochSeconds,
@@ -712,12 +781,14 @@ function buildLineup(
   const slots: SlotResult[] = formation.slots.map((slot, i) => {
     const card = at(cards, i);
     const s = scores[i] ?? 0;
+    const pc = chem.players[i];
+    const level = pc?.points ?? 0;
+    // Ranked against every eligible card at the same chemistry level.
     const eligibleScores = pool.flatMap((c) => {
-      const v = scoreFor(c, slot.position);
+      const v = scoreAtLevel(c, slot.position, level);
       return v === null ? [] : [v];
     });
     const positionalRank = 1 + eligibleScores.filter((v) => v > s + EPS).length;
-    const pc = chem.players[i];
     // Strongest positional alternative not already in the XI, with squad effects recalculated.
     let alternative: AlternativeComparison | null = null;
     const alt = pool
@@ -730,8 +801,10 @@ function buildLineup(
       .sort((a, b) => b.v - a.v || a.c.itemId - b.c.itemId)[0];
     if (alt) {
       const swapped = cards.map((c, j) => (j === i ? alt.c : c));
-      const sChem = calculateChemistry(toLineup(formation, swapped), options).total;
-      const sMean = mean + (alt.v - s) / nSlots;
+      const swappedChem = calculateChemistry(toLineup(formation, swapped), options);
+      const sChem = swappedChem.total;
+      // With levels, every starter's score follows its new chemistry.
+      const sMean = levelsFor ? meanOf(swapped, swappedChem) : mean + (alt.v - s) / nSlots;
       const violates: string[] = [];
       if (sChem < minChem)
         violates.push(`chemistry ${String(sChem)} below the minimum ${String(minChem)}`);
@@ -753,8 +826,26 @@ function buildLineup(
     const links = pc
       ? `club ×${String(pc.club.count)}, league ×${String(pc.league.count)}, nation ×${String(pc.nation.count)}`
       : "";
+    let chemistryAdjustment: SlotChemistryAdjustment | null = null;
+    if (levelsFor && SCORING.has(slot.position)) {
+      const a = scorePlayer(card.scoring, slot.position as ScoringPosition, req.scoringProfile, {
+        chemistryLevel: Math.min(3, Math.max(0, level)) as 0 | 1 | 2 | 3,
+      }).chemistryAdjustment;
+      const unadjusted = scoreFor(card, slot.position) ?? 0;
+      chemistryAdjustment = {
+        unadjusted,
+        delta: s - unadjusted,
+        styleId: a?.styleId ?? null,
+        styleName: a?.styleName ?? null,
+        applied: a?.applied ?? false,
+        reason: a?.reason ?? "No chemistry adjustment.",
+      };
+    }
     const why =
-      `Positional score ${s.toFixed(1)} (#${String(positionalRank)} of ${String(eligibleScores.length)} eligible for ${slot.position}); ` +
+      (chemistryAdjustment
+        ? `Chemistry-adjusted score ${s.toFixed(1)} (${chemistryAdjustment.unadjusted.toFixed(1)} unadjusted, ${signed(chemistryAdjustment.delta)} from ${chemistryAdjustment.applied ? (chemistryAdjustment.styleName ?? "its style") : "no boost"} at chemistry ${String(level)}; ` +
+          `#${String(positionalRank)} of ${String(eligibleScores.length)} eligible for ${slot.position} at that chemistry); `
+        : `Positional score ${s.toFixed(1)} (#${String(positionalRank)} of ${String(eligibleScores.length)} eligible for ${slot.position}); `) +
       `chemistry ${String(pc?.points ?? 0)}/3${pc?.special ? ` (${pc.special})` : ` (${links})`}.` +
       (alternative && alternative.deltaObjective < 0 && alternative.positionalScore > s
         ? " Chosen over a higher-scoring card because the swap would lower the overall objective."
@@ -775,6 +866,7 @@ function buildLineup(
         : 0,
       why,
       alternative,
+      chemistryAdjustment,
     };
   });
 
@@ -803,6 +895,9 @@ function buildLineup(
     profileId: req.scoringProfile.id,
     profileVersion: req.scoringProfile.version,
     scoreSource: req.scoreSource ?? "baseline",
+    chemistryStyleTableId: levelsFor
+      ? (cards.find((c) => c.scoring.chemistryStyle)?.scoring.chemistryStyle?.tableId ?? null)
+      : null,
     optimality: complete ? "optimal" : "feasible",
     chemistryProvisional: chem.provisional,
     chemistryAssumptions: chem.assumptions,

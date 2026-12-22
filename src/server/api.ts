@@ -10,7 +10,11 @@ import type {
   FormationVerification,
   Manager,
 } from "../chemistry/types.js";
-import type { OptimizationResult, ObjectiveMode } from "../optimizer/types.js";
+import type {
+  OptimizationResult,
+  ObjectiveMode,
+  SlotChemistryAdjustment,
+} from "../optimizer/types.js";
 import type { PlayerScore, ScoringMode } from "../scoring/types.js";
 
 export type { ScoringMode } from "../scoring/types.js";
@@ -50,7 +54,22 @@ export interface StatusDto {
     readonly highsAvailable: boolean | null;
     readonly activeJobId: string | null;
   };
+  /** The local chemistry-style table (chemistry-adjusted objective), or null when none is set up. */
+  readonly chemistryStyles: ChemistryStylesSummaryDto | null;
 }
+
+/** A provider chemistry-style table (not verified in-game). */
+export interface ChemistryStylesSummaryDto {
+  readonly id: string;
+  readonly provider: string;
+  readonly providerVersion: number | null;
+  readonly retrievedAt: string;
+  readonly styles: number;
+  readonly evidence: "provider";
+}
+
+/** How a chemistry-adjusted slot score was reached (re-exported optimizer type). */
+export type SlotAdjustmentDto = SlotChemistryAdjustment;
 
 export type WorkerStateDto = "not-started" | "initializing" | "ready" | "busy" | "restarting";
 
@@ -170,6 +189,33 @@ export interface ScoreBreakdownDto {
   readonly final: number;
   /** Weakest evidence the final score rests on. */
   readonly evidence: "face-only" | "consistency-checked" | "includes-inferred";
+  /**
+   * Chemistry-adjusted objective only: the equipped style's boosts at this
+   * player's chemistry. `final` stays the unadjusted score; `adjusted` is the
+   * score the objective uses. Provider data, not verified in-game.
+   */
+  readonly chemistry?: {
+    readonly level: number;
+    readonly tableId: string | null;
+    readonly style: { readonly id: number | null; readonly name: string | null };
+    readonly applied: boolean;
+    readonly reason: string;
+    readonly boosts: readonly {
+      readonly attribute: string;
+      readonly base: number;
+      readonly boost: number;
+      readonly boosted: number;
+      readonly applied: number;
+      readonly weight: number;
+      readonly points: number;
+    }[];
+    /** Boosted attributes with no base value: not scored. */
+    readonly unscored: readonly string[];
+    readonly unadjusted: number;
+    readonly delta: number;
+    readonly adjusted: number;
+    readonly evidence: "provider";
+  };
 }
 
 export interface PositionScoreDto {
@@ -177,6 +223,11 @@ export interface PositionScoreDto {
   readonly score: number;
   /** Absent in cards stored with results saved before Phase 4B-B. */
   readonly breakdown?: ScoreBreakdownDto;
+  /**
+   * With a local chemistry-style table: this score with the equipped style's
+   * boosts at chemistry 0, 1, 2 and 3 (index = chemistry). Provider data.
+   */
+  readonly chemistryLevels?: readonly number[];
 }
 
 /** The frozen reference behind the enhanced modes (see docs/meta-scoring.md). */
@@ -219,6 +270,17 @@ export interface ClubCardDto {
   readonly skillMovesCode: number | null;
   readonly weakFootCode: number | null;
   readonly classification: ChemistryClassification;
+  /**
+   * Equipped chemistry style resolved against the local style table (null
+   * when no table is set up). Provider data, not verified in-game.
+   */
+  readonly chemistryStyle?: {
+    readonly id: number | null;
+    readonly name: string | null;
+    /** Whether boosts can be scored for this card (needs checked detailed attributes). */
+    readonly scorable: boolean;
+    readonly reason: string;
+  } | null;
   /** Baseline positional scores for every eligible position (selected profile). */
   readonly scores: readonly PositionScoreDto[];
   readonly bestScore: PositionScoreDto | null;
@@ -414,6 +476,8 @@ export interface LineupRequestDto {
   readonly chemistryWeight: number;
   /** Default baseline. Evaluated with the current scoring reference. */
   readonly scoringMode?: ScoringMode;
+  /** Chemistry-adjusted objective: the frozen style table (default: the local table). */
+  readonly chemistryStylesId?: string | null;
 }
 
 export interface LineupMetricsDto {
@@ -424,6 +488,8 @@ export interface LineupMetricsDto {
     readonly slotId: string;
     readonly score: number | null;
     readonly chemistry: number;
+    /** Chemistry-adjusted objective only (null otherwise). */
+    readonly adjustment: SlotAdjustmentDto | null;
   }[];
   readonly provisional: boolean;
   readonly assumptions: readonly string[];
@@ -484,6 +550,8 @@ export interface DisplaySlotDto {
   readonly why: string | null;
   /** True when this slot differs from the solver's lineup. */
   readonly edited: boolean;
+  /** Chemistry-adjusted lineups: how positionalScore was reached (absent otherwise). */
+  readonly chemistryAdjustment?: SlotAdjustmentDto | null;
 }
 
 /** A lineup as displayed: either the solver's output or a manual edit of it. */
@@ -508,6 +576,8 @@ export interface DisplayLineupDto {
   readonly scoringMode: ScoringMode;
   /** Scoring reference used by an enhanced mode; null for baseline. */
   readonly scoringReferenceId: string | null;
+  /** Frozen chemistry-style table of a chemistry-adjusted lineup (absent or null otherwise). */
+  readonly chemistryStylesId?: string | null;
   readonly chemistryProvisional: boolean;
   readonly chemistryAssumptions: readonly string[];
   readonly valid: boolean;
@@ -547,6 +617,8 @@ export interface ResultRecordDto {
   readonly scoring: {
     readonly mode: ScoringMode;
     readonly reference: ScoringReferenceSummaryDto | null;
+    /** Chemistry-adjusted results: the frozen style table (null otherwise). */
+    readonly chemistryStyles: ChemistryStylesSummaryDto | null;
   };
   /** The original solver result, unchanged. */
   readonly result: OptimizationViewDto;

@@ -16,6 +16,7 @@ import { z } from "zod";
 import type { OwnedPlayer } from "../domain/player.js";
 import { buildDetailedReference } from "../scoring/faceModel.js";
 import { toScoringCard } from "../scoring/input.js";
+import type { ChemistryStyleTable } from "../scoring/chemistryStyles.js";
 import { BALANCED } from "../scoring/profiles.js";
 import {
   OUTFIELD_FACE,
@@ -161,6 +162,7 @@ export function scoringCardsFor(
   enriched: readonly (EnrichedPlayer | null)[],
   mode: ScoringMode,
   reference: ScoringReference | null,
+  chemistryStyles?: ChemistryStyleTable,
 ): ScoringCard[] {
   const inferredPlayStyles =
     mode === "enhanced-experimental" && reference ? inferredPlayStyleMap(reference) : undefined;
@@ -168,6 +170,7 @@ export function scoringCardsFor(
     toScoringCard(p, enriched[i] ?? null, {
       mode,
       ...(inferredPlayStyles ? { inferredPlayStyles } : {}),
+      ...(chemistryStyles ? { chemistryStyles } : {}),
     }),
   );
 }

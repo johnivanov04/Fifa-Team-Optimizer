@@ -17,6 +17,13 @@
  * Nothing is pruned except by this bound, the hard constraints, and
  * symmetry between identical-position slots (swapping two cards between
  * them changes neither score nor chemistry).
+ *
+ * Chemistry-adjusted objective (`levels` set, wc = 0): a card's score depends
+ * on its own chemistry k, score = levels[k][card][slot]. Every bound then uses
+ * the best score at any level the card can still reach, max_{k ≤ chemUB}
+ * levels[k], which is valid because chemUB bounds the final chemistry and
+ * nothing assumes scores rise with chemistry. Swap dominance must hold at
+ * every pair of levels. The leaf evaluates each card at its exact chemistry.
  */
 import { tierPoints } from "../chemistry/rules.js";
 import type { ChemistryRuleset, ClubAffiliations, Formation, Manager } from "../chemistry/types.js";
@@ -42,6 +49,11 @@ export interface CompiledProblem {
   readonly slots: readonly { readonly id: string; readonly position: string }[];
   /** score[cardIndex][slotIndex], or NaN when ineligible. */
   readonly score: readonly Float64Array[];
+  /**
+   * Chemistry-adjusted objective only: levels[k][cardIndex][slotIndex] is the
+   * score at individual chemistry k (0-3); levels[0] equals `score`. Null otherwise.
+   */
+  readonly levels: readonly (readonly Float64Array[])[] | null;
   /** Candidate card indices per slot, sorted by score descending then item ID. */
   readonly candidates: readonly (readonly number[])[];
   readonly tiers: {
@@ -85,7 +97,11 @@ export interface CompileInput {
     };
     /** Positional score per formation slot position, null when ineligible. */
     readonly scoreFor: (position: string) => number | null;
+    /** Chemistry-adjusted objective: scores at chemistry 0-3 for a position (null when ineligible). */
+    readonly levelsFor?: (position: string) => readonly number[] | null;
   }[];
+  /** Build `levels` from `levelsFor` (chemistry-adjusted objective). */
+  readonly adjusted?: boolean;
   readonly ruleset: ChemistryRuleset;
   readonly affiliations: ClubAffiliations;
   readonly manager: Manager | null;
@@ -124,6 +140,22 @@ export function compile(input: CompileInput): CompiledProblem {
   const score = input.cards.map((c) =>
     Float64Array.from(slots, (s) => c.scoreFor(s.position) ?? NaN),
   );
+  const levels =
+    input.adjusted === true
+      ? [0, 1, 2, 3].map((k) =>
+          input.cards.map((c, ci) =>
+            Float64Array.from(slots, (s, si) => {
+              if (Number.isNaN(score[ci]?.[si] ?? NaN)) return NaN;
+              const v = c.levelsFor?.(s.position)?.[k];
+              if (v === undefined || !Number.isFinite(v))
+                throw new Error(
+                  `Internal error: no chemistry-${String(k)} score for item ${String(c.itemId)} at ${s.position}.`,
+                );
+              return v;
+            }),
+          ),
+        )
+      : null;
   const candidates = slots.map((_, si) =>
     cards
       .map((_, ci) => ci)
@@ -139,6 +171,7 @@ export function compile(input: CompileInput): CompiledProblem {
     cards,
     slots,
     score,
+    levels,
     candidates,
     tiers: {
       club: tierTable(input.ruleset.thresholds.club),
@@ -212,6 +245,43 @@ export function setChemistry(
     return pts > 3 ? 3 : pts;
   });
   return { total: perMember.reduce((a, b) => a + b, 0), perMember };
+}
+
+/** A card's score in a slot at individual chemistry `chem` (the plain score without levels). */
+export function scoreAt(p: CompiledProblem, ci: number, si: number, chem: number): number {
+  const table = p.levels ? p.levels[chem > 3 ? 3 : chem < 0 ? 0 : chem] : p.score;
+  return table?.[ci]?.[si] ?? NaN;
+}
+
+/** The best score a card can have in a slot at any chemistry up to `ub` (upper bound use). */
+export function bestScoreUpTo(p: CompiledProblem, ci: number, si: number, ub: number): number {
+  if (!p.levels) return p.score[ci]?.[si] ?? NaN;
+  let best = -Infinity;
+  const top = ub >= 3 ? 3 : Math.floor(ub);
+  for (let k = 0; k <= top; k++) {
+    const v = p.levels[k]?.[ci]?.[si] ?? NaN;
+    if (Number.isNaN(v)) return NaN;
+    if (v > best) best = v;
+  }
+  return best;
+}
+
+/**
+ * Exact objective parts of a slot assignment: each card scored at its own
+ * chemistry when the problem is chemistry-adjusted. NaN scoreSum when a card
+ * is ineligible for its slot.
+ */
+export function assignmentValue(
+  p: CompiledProblem,
+  assignment: readonly number[],
+  wc: number,
+): { objective: number; scoreSum: number; chemistry: number } {
+  const { total, perMember } = setChemistry(p, assignment);
+  let scoreSum = 0;
+  assignment.forEach((ci, si) => {
+    scoreSum += scoreAt(p, ci, si, p.levels ? (perMember[si] ?? 0) : 0);
+  });
+  return { objective: scoreSum / assignment.length + wc * total, scoreSum, chemistry: total };
 }
 
 // --- branch and bound -------------------------------------------------------------
@@ -370,6 +440,7 @@ function assignmentBound(
 export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutcome {
   const nSlots = p.slots.length;
   const nCards = p.cards.length;
+  const adjusted = p.levels !== null;
 
   // Slot order: position-locked first, then identical-position groups by
   // ascending candidate count (most constrained first).
@@ -727,9 +798,17 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
       forbiddenMasks.some((mask) => members.filter((ci) => mask[ci] !== 1).length < o.minDifferent)
     )
       return;
-    const chem = setChemistry(p, members).total;
+    const chemistry = setChemistry(p, members);
+    const chem = chemistry.total;
     if (chem < o.minChemistry) return;
-    const objective = scoreSum / nSlots + o.wc * chem;
+    let leafSum = scoreSum;
+    if (adjusted) {
+      leafSum = 0;
+      members.forEach((ci, d) => {
+        leafSum += scoreAt(p, ci, order[d] ?? 0, chemistry.perMember[d] ?? 0);
+      });
+    }
+    const objective = leafSum / nSlots + o.wc * chem;
     const th = threshold();
     if (th !== null && objective < th - EPS) return;
     const assignment = new Array<number>(nSlots);
@@ -740,7 +819,7 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
       if (objective <= (top[existing]?.sol.objective ?? Infinity) + EPS) return;
       top.splice(existing, 1);
     }
-    top.push({ sol: { assignment, objective, scoreSum, chemistry: chem }, key });
+    top.push({ sol: { assignment, objective, scoreSum: leafSum, chemistry: chem }, key });
     top.sort((a, b) =>
       Math.abs(a.sol.objective - b.sol.objective) <= EPS
         ? a.key.localeCompare(b.key)
@@ -791,12 +870,14 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
     }
 
     // Bound.
-    let bound = scoreSum / nSlots;
+    let bound = adjusted ? 0 : scoreSum / nSlots;
     let chemBound = 0;
     let futureChem = 0;
     for (let d = 0; d < depth; d++) {
-      const ub = chemUB(assigned[d] ?? 0, rem, false);
+      const ci = assigned[d] ?? 0;
+      const ub = chemUB(ci, rem, false);
       bound += o.wc * ub;
+      if (adjusted) bound += bestScoreUpTo(p, ci, order[d] ?? 0, ub) / nSlots;
       chemBound += ub;
     }
     const combinedTop: { v: number; ci: number }[][] = [];
@@ -811,15 +892,20 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
       let bestChem = 0;
       for (const ci of slotCandidates(si)) {
         if (!usable(ci) || (lockedByPosition.has(ci) && o.positionLocks.get(si) !== ci)) continue;
-        const s = (p.score[ci]?.[si] ?? 0) / nSlots;
-        if (sTop.length < rem) sTop.push({ v: s, ci });
-        const kth = top.length < rem ? -Infinity : (top[rem - 1]?.v ?? -Infinity);
-        if (s + o.wc * 3 <= kth && bestChem >= 3 && sTop.length >= rem) break;
+        const s0 = (p.score[ci]?.[si] ?? 0) / nSlots;
+        if (!adjusted) {
+          // Candidates are sorted by plain score, so later ones cannot beat this
+          // bound. Not valid with levels (a later card may gain more from chemistry).
+          if (sTop.length < rem) sTop.push({ v: s0, ci });
+          const kth = top.length < rem ? -Infinity : (top[rem - 1]?.v ?? -Infinity);
+          if (s0 + o.wc * 3 <= kth && bestChem >= 3 && sTop.length >= rem) break;
+        }
         let ub = ubCache.get(ci);
         if (ub === undefined) {
           ub = chemUB(ci, rem, true);
           ubCache.set(ci, ub);
         }
+        const s = adjusted ? bestScoreUpTo(p, ci, si, ub) / nSlots : s0;
         pushTop(top, rem, s + o.wc * ub, ci);
         if (ub > bestChem) bestChem = ub;
       }
@@ -832,8 +918,9 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
     if (chemBound < o.minChemistry) return;
     const combined = assignmentBound(combinedTop, (i, ci) => {
       const si = remSlots[i] ?? 0;
-      const sc = p.score[ci]?.[si] ?? NaN;
-      return Number.isNaN(sc) ? NaN : sc / nSlots + o.wc * (ubCache.get(ci) ?? 3);
+      const ub = ubCache.get(ci) ?? 3;
+      const sc = adjusted ? bestScoreUpTo(p, ci, si, ub) : (p.score[ci]?.[si] ?? NaN);
+      return Number.isNaN(sc) ? NaN : sc / nSlots + o.wc * ub;
     });
     if (combined === -Infinity) return;
     bound += combined;
@@ -842,7 +929,9 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
     if (o.wc > 0 || o.minChemistry > 0) {
       const joint = Math.min(chemBound, jointChemBound(rem), deficitBound(depth, rem, futureChem));
       if (joint < o.minChemistry) return;
-      if (th !== null) {
+      // The positional part of this bound uses plain scores, so it is skipped
+      // with levels (chemistry can raise a score above its plain value).
+      if (th !== null && !adjusted) {
         const pos = assignmentBound(scoreTop, (i, ci) => {
           const sc = p.score[ci]?.[remSlots[i] ?? 0] ?? NaN;
           return Number.isNaN(sc) ? NaN : sc / nSlots;
@@ -862,6 +951,8 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
       // Swap dominance: if exchanging ci with an already placed card raises the
       // positional sum, the swapped branch has the same card set and chemistry
       // and a strictly better objective, so this branch can be skipped.
+      // With levels each card keeps its chemistry k after the swap (same set), so
+      // the swap must gain at every level: min_k Δci(k) + min_j Δce(j) > 0.
       let dominated = false;
       const sHere = p.score[ci]?.[si] ?? 0;
       // A position-locked card must stay in its slot, so it is never swapped.
@@ -869,13 +960,26 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
         const se = order[e] ?? 0;
         if (o.positionLocks.has(se)) continue;
         const ce = assigned[e] ?? 0;
+        if (adjusted) {
+          let gainCi = Infinity;
+          let gainCe = Infinity;
+          for (const lv of p.levels) {
+            gainCi = Math.min(gainCi, (lv[ci]?.[se] ?? NaN) - (lv[ci]?.[si] ?? NaN));
+            gainCe = Math.min(gainCe, (lv[ce]?.[si] ?? NaN) - (lv[ce]?.[se] ?? NaN));
+          }
+          if (Number.isNaN(gainCi) || Number.isNaN(gainCe)) continue;
+          if (gainCi + gainCe > EPS) dominated = true;
+          continue;
+        }
         const a1 = p.score[ci]?.[se] ?? NaN;
         const a2 = p.score[ce]?.[si] ?? NaN;
         if (Number.isNaN(a1) || Number.isNaN(a2)) continue;
         if (a1 + a2 > sHere + (p.score[ce]?.[se] ?? 0) + EPS) dominated = true;
       }
       if (dominated) continue;
-      children.push({ ci, v: (p.score[ci]?.[si] ?? 0) / nSlots + o.wc * chemUB(ci, rem, true) });
+      const ub = chemUB(ci, rem, true);
+      const sv = adjusted ? bestScoreUpTo(p, ci, si, ub) : (p.score[ci]?.[si] ?? 0);
+      children.push({ ci, v: sv / nSlots + o.wc * ub });
     }
     children.sort((a, b) => b.v - a.v || a.ci - b.ci);
 

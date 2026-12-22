@@ -16,7 +16,12 @@ export const ManagerSchema = z
   .strictObject({ nationId: managerId, leagueId: managerId })
   .nullable();
 
-export const ObjectiveSchema = z.enum(["balanced", "quality", "chemistry-first"]);
+export const ObjectiveSchema = z.enum([
+  "balanced",
+  "quality",
+  "chemistry-first",
+  "chemistry-adjusted",
+]);
 const profileId = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
 const formationId = z.string().regex(/^[0-9A-Za-z() -]{1,20}$/);
 
@@ -51,6 +56,12 @@ export const LineupRequestSchema = z.strictObject({
   objective: ObjectiveSchema,
   chemistryWeight: z.number().min(0).max(100),
   scoringMode: z.enum(SCORING_MODES).default("baseline"),
+  /** Chemistry-adjusted objective: the frozen style table (default: the local table). */
+  chemistryStylesId: z
+    .string()
+    .regex(/^cs-[0-9a-f]{12}$/)
+    .nullable()
+    .optional(),
 });
 
 export const InspectRequestSchema = LineupRequestSchema.extend({

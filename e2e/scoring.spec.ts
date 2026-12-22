@@ -91,3 +91,47 @@ test("compares the three modes with a cross-evaluation matrix", async ({ page, b
   await expect(matrix.getByText(/relies on inferred PlayStyle mappings/)).toBeVisible();
   expect(problems).toEqual([]);
 });
+
+test("the experimental chemistry-adjusted objective is labelled and explained", async ({
+  page,
+  baseURL,
+}) => {
+  const problems = guard(page, baseURL ?? "");
+  await ensureClub(page);
+
+  // Player details: the equipped style and the score at each chemistry level.
+  await page.locator(".pcard").first().click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("Chemistry style")).toBeVisible();
+  await expect(dialog.getByRole("table", { name: "Score by individual chemistry" })).toBeVisible();
+  await expect(dialog.getByText(/not verified in-game/).first()).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await page.goto("/#/optimizer");
+  await expect(page.getByLabel("Scoring mode")).toHaveValue("baseline");
+  await page.getByRole("radio", { name: "Chem-adjusted" }).click();
+  await expect(page.getByRole("note").getByText(/not verified in-game/)).toBeVisible();
+  await page.getByText("Advanced").click();
+  await expect(page.getByLabel(/Chemistry weight/)).toBeDisabled();
+  await page.getByRole("radio", { name: /Thorough/ }).click();
+  await page.getByRole("button", { name: "Generate XI" }).click();
+  await expect(page.getByText("Optimization finished.")).toBeVisible({ timeout: 45_000 });
+  await expect(
+    page.getByLabel("Scoring used").getByText("Chemistry-adjusted (experimental)"),
+  ).toBeVisible();
+
+  // The slot explanation shows unadjusted → style → chemistry → boost → adjusted.
+  await page.locator(".pitch .mini").first().click();
+  const slot = page.getByRole("dialog");
+  const b = slot.getByLabel(/Score breakdown at/);
+  await expect(b.getByText("Unadjusted positional score")).toBeVisible();
+  await expect(b.getByText("Equipped chemistry style")).toBeVisible();
+  await expect(b.getByText("Individual chemistry")).toBeVisible();
+  await expect(b.getByText("Chemistry-style adjustment")).toBeVisible();
+  await expect(b.getByText("Final adjusted positional score")).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // Leave the default objective for the other tests.
+  await page.getByRole("radio", { name: "Balanced" }).click();
+  expect(problems).toEqual([]);
+});

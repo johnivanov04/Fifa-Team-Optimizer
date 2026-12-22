@@ -40,6 +40,7 @@ const INCOMPLETE_WARNING = /club data is incomplete/i;
 export function Optimizer({ go }: { go: (p: Page) => void }) {
   const store = useStore();
   const {
+    status,
     settings: s,
     setSettings,
     meta,
@@ -262,9 +263,26 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                     label: "Max chemistry",
                     hint: "Chemistry first, then quality",
                   },
+                  ...(status?.chemistryStyles
+                    ? [
+                        {
+                          value: "chemistry-adjusted" as const,
+                          label: "Chem-adjusted",
+                          hint: "Experimental: each player's score includes their chemistry style's boosts at their own chemistry (provider table, not verified in-game)",
+                        },
+                      ]
+                    : []),
                 ]}
               />
             </div>
+            {s.objective === "chemistry-adjusted" && (
+              <p className="muted small" role="note">
+                <Badge tone="warn">Experimental</Badge> Scores include chemistry-style boosts from a
+                provider table ({status?.chemistryStyles?.id ?? "not set up"}), not verified
+                in-game. Chemistry counts only through those boosts (no chemistry weight); a minimum
+                chemistry still applies. Objective values are not comparable with other objectives.
+              </p>
+            )}
             <div className="field">
               <span>Search</span>
               <Segmented
@@ -622,6 +640,16 @@ function ResultPanel({
         )}
         {record.scoring.mode === "enhanced-experimental" && (
           <span className="muted">PlayStyle points rest on inferred mappings.</span>
+        )}
+        {record.settings.objective === "chemistry-adjusted" && (
+          <>
+            <Badge tone="warn">Chemistry-adjusted (experimental)</Badge>
+            <span className="muted">
+              chemistry-style table {record.scoring.chemistryStyles?.id ?? "missing"} (provider
+              data, not verified in-game). Objective values are not comparable with other
+              objectives.
+            </span>
+          </>
         )}
       </p>
       {!fromJob && (

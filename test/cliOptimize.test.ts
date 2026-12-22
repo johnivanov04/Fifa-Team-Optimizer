@@ -3,6 +3,7 @@ import { EXIT_IMPORT_ERRORS, EXIT_OK, EXIT_USAGE, runCli, type CliIO } from "../
 import { clubDoc, rawGoalkeeper } from "./fixtures/builders.js";
 import { datasetDoc, EVIDENCE } from "./fixtures/metadata.js";
 import { card, nextTime, withTempDir } from "./fixtures/sync.js";
+import { syntheticStylesBody, syntheticStyleTable } from "./fixtures/chemistryStyles.js";
 
 function harness(files: Record<string, unknown>) {
   const out: string[] = [];
@@ -58,6 +59,9 @@ async function withStore(fn: (run: ReturnType<typeof harness>, store: string[]) 
       "club.json": CLUB,
       "classes.json": { "1": "standard", "10": "hall-of-fut" },
       "bad-classes.json": { "1": "legend" },
+      "styles.json": syntheticStyleTable(),
+      "styles-response.json": { at: "2026-01-02T00:00:00.000Z", json: syntheticStylesBody() },
+      "bad-styles.json": { data: { chemistry_styles: [{ ea_id: 1, type: "outfield" }] } },
       // Every outfield fixture card carries PlayStyle code 3; this verifies its name.
       "meta.json": datasetDoc({
         codes: { playStyle: [{ code: 3, label: "Finesse Shot", evidence: EVIDENCE }] },
@@ -226,6 +230,91 @@ describe("CLI optimize", () => {
       expect(enhanced.lineups[0]?.scoreSource).toBe("enhanced-conservative");
       // Finesse Shot is worth 1.5 at ST in the balanced profile; nothing else is known.
       expect((st(enhanced) ?? 0) - (st(base) ?? 0)).toBeCloseTo(1.5, 9);
+    });
+  });
+
+  it("converts a saved chemistry-style response into a validated table", async () => {
+    await withStore(async (run) => {
+      const r = await run("chemistry-styles", "styles-response.json", "--json");
+      expect(r.code).toBe(EXIT_OK);
+      const t = JSON.parse(r.stdout) as {
+        id: string;
+        evidence: string;
+        source: { retrievedAt: string };
+      };
+      expect(t.id).toBe(syntheticStyleTable().id);
+      expect(t.evidence).toBe("provider");
+      expect(t.source.retrievedAt).toBe("2026-01-02T00:00:00.000Z");
+      const text = await run("chemistry-styles", "styles.json");
+      expect(text.stdout).toMatch(/3 outfield, 1 goalkeeper/);
+      expect(text.stdout).toMatch(/NOT verified in-game/);
+      expect((await run("chemistry-styles", "bad-styles.json")).code).toBe(EXIT_IMPORT_ERRORS);
+      expect((await run("chemistry-styles", "missing.json")).code).toBe(EXIT_USAGE);
+    });
+  });
+
+  it("optimizes the chemistry-adjusted objective only with a table and metadata", async () => {
+    await withStore(async (run, store) => {
+      interface Out {
+        lineups: {
+          objective: number;
+          scoreSource: string;
+          chemistryStyleTableId: string | null;
+          slots: {
+            positionalScore: number;
+            chemistryAdjustment: { applied: boolean; reason: string; delta: number } | null;
+          }[];
+        }[];
+      }
+      const r = await run(
+        "optimize",
+        "--json",
+        "--count",
+        "1",
+        "--objective",
+        "chemistry-adjusted",
+        "--chemistry-styles",
+        "styles.json",
+        "--metadata",
+        "meta.json",
+        ...store,
+      );
+      expect(r.code, r.stderr).toBe(EXIT_OK);
+      const out = JSON.parse(r.stdout) as Out;
+      const l = out.lineups[0];
+      expect(l?.scoreSource).toBe("baseline");
+      expect(l?.chemistryStyleTableId).toBe(syntheticStyleTable().id);
+      // The fixture cards' style ids are not in the synthetic table: no boosts, said so.
+      for (const slot of l?.slots ?? []) {
+        expect(slot.chemistryAdjustment?.applied).toBe(false);
+        expect(slot.chemistryAdjustment?.delta).toBe(0);
+      }
+      const mean = (l?.slots ?? []).reduce((n, x) => n + x.positionalScore, 0) / 11;
+      expect(l?.objective).toBeCloseTo(mean, 9);
+      for (const args of [
+        ["--objective", "chemistry-adjusted"],
+        ["--objective", "chemistry-adjusted", "--chemistry-styles", "styles.json"],
+        ["--objective", "chemistry-adjusted", "--metadata", "meta.json"],
+        [
+          "--objective",
+          "chemistry-adjusted",
+          "--chemistry-styles",
+          "styles.json",
+          "--metadata",
+          "meta.json",
+          "--chemistry-weight",
+          "5",
+        ],
+        [
+          "--objective",
+          "chemistry-adjusted",
+          "--chemistry-styles",
+          "bad-styles.json",
+          "--metadata",
+          "meta.json",
+        ],
+      ])
+        expect((await run("optimize", ...args, ...store)).code, args.join(" ")).toBe(EXIT_USAGE);
     });
   });
 

@@ -8,8 +8,8 @@
  * improves the objective.
  */
 import {
+  assignmentValue,
   maxAssignmentWithRows,
-  setChemistry,
   type CompiledProblem,
   type SearchSolution,
 } from "./search.js";
@@ -33,21 +33,18 @@ export function localSearch(p: CompiledProblem, c: HeuristicConstraints): Search
     for (const [si, ci] of c.positionLocks) if (a[si] !== ci) return null;
     for (const ci of c.lockedCards) if (!a.includes(ci)) return null;
     if (c.forbidden.some((f) => a.filter((ci) => !f.has(ci)).length < c.minDifferent)) return null;
-    const chem = setChemistry(p, a).total;
-    if (chem < c.minChemistry) return null;
-    const scoreSum = a.reduce((sum, ci, si) => sum + (p.score[ci]?.[si] ?? NaN), 0);
-    if (Number.isNaN(scoreSum)) return null;
-    return { assignment: [...a], objective: scoreSum / n + c.wc * chem, scoreSum, chemistry: chem };
+    const v = assignmentValue(p, a, c.wc);
+    if (v.chemistry < c.minChemistry || Number.isNaN(v.scoreSum)) return null;
+    return { assignment: [...a], ...v };
   };
   // Soft objective used while climbing: infeasible chemistry is penalized, not rejected.
   const soft = (a: readonly number[]): number => {
     if (new Set(a).size !== n || new Set(a.map((ci) => p.cards[ci]?.assetId)).size !== n)
       return -Infinity;
-    const chem = setChemistry(p, a).total;
-    const scoreSum = a.reduce((sum, ci, si) => sum + (p.score[ci]?.[si] ?? NaN), 0);
-    if (Number.isNaN(scoreSum)) return -Infinity;
-    const shortfall = Math.max(0, c.minChemistry - chem);
-    return scoreSum / n + c.wc * chem - 100 * shortfall;
+    const v = assignmentValue(p, a, c.wc);
+    if (Number.isNaN(v.scoreSum)) return -Infinity;
+    const shortfall = Math.max(0, c.minChemistry - v.chemistry);
+    return v.objective - 100 * shortfall;
   };
 
   // Seeds, most promising first: the positional optimum, then one lineup built

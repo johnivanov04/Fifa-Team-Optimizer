@@ -10,7 +10,7 @@ import { getFormation } from "../../src/chemistry/formations.js";
 import { FC27_RULESET } from "../../src/chemistry/rules.js";
 import type { ChemistryProfile, Formation, Manager } from "../../src/chemistry/types.js";
 import type { OptimizeRequest, OptimizerCard } from "../../src/optimizer/types.js";
-import { scorePlayer } from "../../src/scoring/engine.js";
+import { adjustedModeScore, scorePlayer } from "../../src/scoring/engine.js";
 import { BALANCED } from "../../src/scoring/profiles.js";
 import type { ScoringPosition } from "../../src/scoring/types.js";
 
@@ -118,6 +118,11 @@ export interface BruteOptions {
   scoreSource?: "baseline" | "rating";
   ruleset?: typeof FC27_RULESET;
   affiliations?: number[][];
+  /**
+   * Chemistry-adjusted objective: each starter is scored at the chemistry the
+   * Phase 3 engine gives them (scorePlayer with chemistryLevel); wc must be 0.
+   */
+  adjusted?: "baseline" | "enhanced-conservative";
 }
 
 export interface BruteResult {
@@ -153,13 +158,28 @@ export function bruteForce(
         substitutes: [],
         reserves: [],
       };
-      const chem = calculateChemistry(lineup, {
+      const result = calculateChemistry(lineup, {
         ruleset: o.ruleset ?? FC27_RULESET,
         manager: o.manager ?? null,
         affiliations: o.affiliations ?? [],
-      }).total;
+      });
+      const chem = result.total;
       if (chem < (o.minChemistry ?? 0)) return;
-      const mean = sum / slots.length;
+      let total = sum;
+      if (o.adjusted) {
+        const mode = o.adjusted;
+        total = 0;
+        slots.forEach((slot, k) => {
+          const c = chosen[k];
+          const level = result.players.find((pl) => pl.slotId === slot.id)?.points ?? 0;
+          if (!c) return;
+          const sc = scorePlayer(c.scoring, slot.position as ScoringPosition, BALANCED, {
+            chemistryLevel: level as 0 | 1 | 2 | 3,
+          });
+          total += adjustedModeScore(sc, mode) ?? NaN;
+        });
+      }
+      const mean = total / slots.length;
       const objective = mean + o.wc * chem;
       const key = [...ids].sort((x, y) => x - y).join(",");
       const prev = best.get(key);

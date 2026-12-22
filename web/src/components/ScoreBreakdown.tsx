@@ -61,12 +61,69 @@ export function ScoreBreakdown({ b }: { b: ScoreBreakdownDto }) {
           </>
         )}
         <dt>
-          <strong>Final positional score</strong>
+          <strong>{b.chemistry ? "Unadjusted positional score" : "Final positional score"}</strong>
         </dt>
         <dd className="num">
           <strong>{fmt2(b.final)}</strong>
         </dd>
+        {b.chemistry && (
+          <>
+            <dt>Equipped chemistry style</dt>
+            <dd>
+              {b.chemistry.style.name ??
+                (b.chemistry.style.id === null
+                  ? "none recorded"
+                  : `#${String(b.chemistry.style.id)}`)}{" "}
+              <Badge tone="warn">provider data, not verified in-game</Badge>
+            </dd>
+            <dt>Individual chemistry</dt>
+            <dd className="num">{b.chemistry.level}/3</dd>
+            <dt>Chemistry-style adjustment</dt>
+            <dd className="num">
+              {b.chemistry.applied ? (
+                signed(b.chemistry.delta)
+              ) : (
+                <span className="muted">0 (no boost: see below)</span>
+              )}
+            </dd>
+            <dt>
+              <strong>Final adjusted positional score</strong>
+            </dt>
+            <dd className="num">
+              <strong>{fmt2(b.chemistry.adjusted)}</strong>
+            </dd>
+          </>
+        )}
       </dl>
+      {b.chemistry && b.chemistry.boosts.length > 0 && (
+        <ul className="chips" aria-label="Chemistry-style boosts">
+          {b.chemistry.boosts.map((x) => (
+            <li
+              key={x.attribute}
+              className="chip chip-inferred"
+              title={`${x.attribute}: ${String(x.base)} → ${String(x.boosted)} (boost +${String(x.boost)}${x.applied < x.boost ? ", capped at 99" : ""}) × ${x.weight.toFixed(3)}`}
+            >
+              {x.attribute} +{x.applied} {signed(x.points)}
+            </li>
+          ))}
+        </ul>
+      )}
+      {b.chemistry && (
+        <details className="small">
+          <summary>Chemistry-style evidence</summary>
+          <ul className="plain-list muted">
+            <li>{b.chemistry.reason}</li>
+            {b.chemistry.unscored.length > 0 && (
+              <li>
+                Not scored (no base value, never estimated): {b.chemistry.unscored.join(", ")}.
+              </li>
+            )}
+            <li>
+              Table {b.chemistry.tableId ?? "none"}: provider-sourced boosts, not verified in-game.
+            </li>
+          </ul>
+        </details>
+      )}
       {!baselineMode && b.playStyles.items.length > 0 && (
         <ul className="chips" aria-label="PlayStyle points">
           {b.playStyles.items.map((i) => (

@@ -187,6 +187,53 @@ export function detailedAdjustment(
   return { points: terms.reduce((n, t) => n + t.contribution, 0), terms };
 }
 
+/**
+ * What one point of each detailed attribute is worth at a position, through
+ * the face formulas: `baseline` = w_c · a_ck, and `enriched` adds the
+ * sub-attribute mix coefficient w_c · α · (t_ck − a_ck) when `mix` is true
+ * (exactly the coefficient detailedAdjustment uses). Within a category the
+ * weights sum to w_c, so a boosted point counts once. Goalkeeping face
+ * attributes are themselves detailed attributes (weight w_c, no mix); the
+ * goalkeeper speed face has no checked formula and gets no weight.
+ */
+export function attributeWeights(
+  kind: "outfield" | "goalkeeper",
+  faceWeights: FaceWeights,
+  positionDetailed: DetailedWeights,
+  blend: number,
+  mix: boolean,
+): Map<DetailedAttribute, { readonly baseline: number; readonly enriched: number }> {
+  const out = new Map<DetailedAttribute, { baseline: number; enriched: number }>();
+  if (kind === "goalkeeper") {
+    for (const [faceKey, d] of Object.entries(GK_FACE_DETAILED) as [
+      keyof typeof GK_FACE_DETAILED,
+      DetailedAttribute,
+    ][]) {
+      const w = faceWeights[faceKey] ?? 0;
+      if (w !== 0) out.set(d, { baseline: w, enriched: w });
+    }
+    return out;
+  }
+  for (const [category, formula] of Object.entries(FACE_FORMULAS) as [
+    OutfieldFace,
+    Readonly<Partial<Record<DetailedAttribute, number>>>,
+  ][]) {
+    const wc = faceWeights[category] ?? 0;
+    if (wc === 0) continue;
+    const keys = Object.keys(formula) as DetailedAttribute[];
+    const emphasis = keys.reduce((n, k) => n + (positionDetailed[k] ?? 0), 0);
+    for (const k of keys) {
+      const a = formula[k] ?? 0;
+      const coefficient =
+        mix && blend > 0 && emphasis > 0
+          ? wc * blend * ((positionDetailed[k] ?? 0) / emphasis - a)
+          : 0;
+      out.set(k, { baseline: wc * a, enriched: wc * a + coefficient });
+    }
+  }
+  return out;
+}
+
 /** Within-category mix gaps G_c for one card at one position group. */
 export function mixGaps(
   positionDetailed: DetailedWeights,

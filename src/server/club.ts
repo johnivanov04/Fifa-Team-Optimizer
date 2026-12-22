@@ -10,7 +10,8 @@ import { enrichPlayer, type EnrichedPlayer, type Resolved } from "../enrichment/
 import { MetadataCatalog } from "../metadata/catalog.js";
 import type { CodeResolution } from "../metadata/codes.js";
 import { LocalMetadataProvider } from "../metadata/providers.js";
-import { scorePlayer } from "../scoring/engine.js";
+import { adjustedModeScore, scorePlayer } from "../scoring/engine.js";
+import { CHEMISTRY_LEVELS, type ChemistryStyleTable } from "../scoring/chemistryStyles.js";
 import { toScoringCard } from "../scoring/input.js";
 import {
   SCORING_POSITIONS,
@@ -28,6 +29,7 @@ import type {
   CodeDto,
   MetaValueDto,
   OverviewDto,
+  PositionScoreDto,
   PreferencesDto,
   SnapshotSummaryDto,
 } from "./api.js";
@@ -126,6 +128,8 @@ export interface CardContext {
   readonly inferredPlayStyles?: ReadonlyMap<number, string>;
   /** For source and freshness of reference records; omitted means unknown. */
   readonly catalog?: MetadataCatalog;
+  /** Local chemistry-style table: cards then carry their equipped style and per-level scores. */
+  readonly chemistryStyles?: ChemistryStyleTable;
 }
 
 function metaValue<T>(
@@ -236,16 +240,42 @@ export function toCardDto(
     toScoringCard(p, e, {
       mode,
       ...(ctx.inferredPlayStyles ? { inferredPlayStyles: ctx.inferredPlayStyles } : {}),
+      ...(ctx.chemistryStyles ? { chemistryStyles: ctx.chemistryStyles } : {}),
     });
+  const withStyle = scoring.chemistryStyle !== undefined;
   const scores = p.positions.eligible
     .filter((pos) => SCORING.has(pos))
     .flatMap((pos) => {
       const s = scorePlayer(scoring, pos as ScoringPosition, ctx.profile);
       const breakdown = scoreBreakdown(s, mode);
-      return breakdown === null
-        ? []
-        : [{ position: pos, score: breakdown.final, coverage: s.coverage.ratio, breakdown }];
+      if (breakdown === null) return [];
+      const chemistryLevels = withStyle
+        ? CHEMISTRY_LEVELS.map(
+            (level) =>
+              adjustedModeScore(
+                scorePlayer(scoring, pos as ScoringPosition, ctx.profile, {
+                  chemistryLevel: level,
+                }),
+                mode,
+              ) ?? breakdown.final,
+          )
+        : null;
+      return [
+        {
+          position: pos,
+          score: breakdown.final,
+          coverage: s.coverage.ratio,
+          breakdown,
+          chemistryLevels,
+        },
+      ];
     });
+  const dto = (x: (typeof scores)[number]): PositionScoreDto => ({
+    position: x.position,
+    score: x.score,
+    breakdown: x.breakdown,
+    ...(x.chemistryLevels ? { chemistryLevels: x.chemistryLevels } : {}),
+  });
   const best = [...scores].sort((a, b) => b.score - a.score)[0] ?? null;
   const keyAttributes = best
     ? scorePlayer(scoring, best.position as ScoringPosition, ctx.profile)
@@ -257,6 +287,11 @@ export function toCardDto(
           return label === undefined ? [] : [label];
         })
     : [];
+  const styleCheck =
+    withStyle && best
+      ? scorePlayer(scoring, best.position as ScoringPosition, ctx.profile, { chemistryLevel: 3 })
+          .chemistryAdjustment
+      : undefined;
   const declared = ctx.prefs.classifications[String(p.itemId)];
   const classification: ChemistryClassification = declared ?? "unknown";
   const name = e.fields.name.status === "verified" ? e.fields.name.value : null;
@@ -293,10 +328,18 @@ export function toCardDto(
     skillMovesCode: p.skillMovesCode,
     weakFootCode: p.weakFootCode,
     classification,
-    scores: scores.map(({ position, score, breakdown }) => ({ position, score, breakdown })),
-    bestScore: best
-      ? { position: best.position, score: best.score, breakdown: best.breakdown }
-      : null,
+    ...(withStyle
+      ? {
+          chemistryStyle: {
+            id: scoring.chemistryStyle.styleId,
+            name: scoring.chemistryStyle.style?.name ?? null,
+            scorable: styleCheck?.applied ?? false,
+            reason: styleCheck?.reason ?? "No eligible scored position.",
+          },
+        }
+      : {}),
+    scores: scores.map(dto),
+    bestScore: best ? dto(best) : null,
     coverage: best?.coverage ?? 0,
     locked: ctx.prefs.locked.includes(p.itemId),
     excluded: ctx.prefs.excluded.includes(p.itemId),
@@ -322,9 +365,11 @@ export function buildCards(
   const cards = snapshot.players.map((p, i) => {
     const e = enriched[i];
     if (!e) throw new Error("Internal error: enrichment length mismatch.");
-    const sc = toScoringCard(p, mode === "baseline" ? null : e, {
+    // In baseline mode the enrichment is read only by a chemistry-style view.
+    const sc = toScoringCard(p, mode === "baseline" && !ctx.chemistryStyles ? null : e, {
       mode,
       ...(ctx.inferredPlayStyles ? { inferredPlayStyles: ctx.inferredPlayStyles } : {}),
+      ...(ctx.chemistryStyles ? { chemistryStyles: ctx.chemistryStyles } : {}),
     });
     scoringCards.set(p.itemId, sc);
     return toCardDto(p, e, { ...ctx, catalog }, sc);

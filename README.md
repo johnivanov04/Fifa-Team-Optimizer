@@ -36,8 +36,12 @@ architecture, roadmap and decisions.
   `fc27-club import-plan` estimates requests without making any; `fc27-club datafluxor-import`
   is the only command that can make requests, and only with an explicit `--approve-requests`
   budget and a persistent request ledger. The web app reads the local cache only.
-  See [docs/datafluxor-adapter.md](docs/datafluxor-adapter.md). A chemistry-adjusted scoring
-  mode is proposed, not implemented: [docs/chemistry-adjusted-scoring.md](docs/chemistry-adjusted-scoring.md).
+  See [docs/datafluxor-adapter.md](docs/datafluxor-adapter.md).
+- An optional, **experimental** chemistry-adjusted objective (Phase 4C): each starter's score
+  includes their equipped chemistry style's boosts at their own chemistry, from a local
+  provider table that is **not verified in-game** (`fc27-club chemistry-styles`, then
+  `optimize --objective chemistry-adjusted --chemistry-styles data/chemistry-styles.json`).
+  See [docs/chemistry-adjusted-scoring.md](docs/chemistry-adjusted-scoring.md).
 
 ## Install
 

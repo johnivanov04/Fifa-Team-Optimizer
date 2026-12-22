@@ -25,6 +25,7 @@ function sideOf(s: SavedSquadDto): CompareSide {
     chemistryWeight: s.settings.chemistryWeight,
     scoringMode: s.scoringMode,
     scoringReferenceId: s.lineup.scoringReferenceId,
+    chemistryStylesId: s.lineup.chemistryStylesId ?? null,
   };
 }
 

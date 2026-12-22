@@ -1949,3 +1949,20 @@ textarea:focus-visible {
 section[aria-label="Reference metadata"] h4 {
   margin: 16px 0 6px;
 }
+
+/* Score by individual chemistry (player details, chemistry-adjusted objective). */
+.mini-table {
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  margin: 0.25rem 0 0.5rem;
+}
+.mini-table th,
+.mini-table td {
+  padding: 0.15rem 0.5rem;
+  text-align: right;
+  border-bottom: 1px solid var(--line, #ddd);
+}
+.mini-table th[scope="row"],
+.mini-table thead th:first-child {
+  text-align: left;
+}

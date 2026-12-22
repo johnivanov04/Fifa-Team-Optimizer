@@ -80,7 +80,8 @@ export function toRequest(
     allowUnverified: s.allowUnverified,
     profileId: s.profileId,
     objective: s.objective,
-    chemistryWeight: s.chemistryWeight,
+    // The chemistry-adjusted objective has no chemistry weight (it would count chemistry twice).
+    chemistryWeight: s.objective === "chemistry-adjusted" ? 0 : s.chemistryWeight,
     minChemistry: s.minChemistry,
     includeActiveLoans: s.includeActiveLoans,
     lockedItems: prefs.locked,

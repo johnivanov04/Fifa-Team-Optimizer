@@ -3,7 +3,7 @@
  * reorganizes what the engine computed, so the numbers shown always equal the
  * numbers the optimizer and lineup evaluation use.
  */
-import { modeScore } from "../scoring/engine.js";
+import { adjustedModeScore, modeScore } from "../scoring/engine.js";
 import type { PlayerScore, ScoreComponent, ScoringMode } from "../scoring/types.js";
 import type { ScoreBreakdownDto } from "./api.js";
 
@@ -79,11 +79,42 @@ export function scoreBreakdown(score: PlayerScore, mode: ScoringMode): ScoreBrea
         note: ps?.detail ?? "No PlayStyles.",
       };
 
+  const adj = score.chemistryAdjustment;
   const notScored = enhanced
     ? score.components
+        // With a chemistry adjustment the style is shown in its own section.
         .filter((c) => c.id in COMPONENT_LABEL && c.points === 0)
+        .filter((c) => !(adj && c.id === "chemistry-style"))
         .map((c) => ({ component: COMPONENT_LABEL[c.id] ?? c.id, reason: c.detail }))
     : [];
+  const adjusted = adj ? adjustedModeScore(score, mode) : null;
+  const chemistry: ScoreBreakdownDto["chemistry"] =
+    adj && adjusted !== null
+      ? {
+          level: adj.level,
+          tableId: adj.tableId,
+          style: { id: adj.styleId, name: adj.styleName },
+          applied: adj.applied,
+          reason: adj.reason,
+          boosts: adj.boosts.map((b) => {
+            const weight = enhanced ? b.enrichedWeight : b.baselineWeight;
+            return {
+              attribute: b.attribute,
+              base: b.base,
+              boost: b.boost,
+              boosted: b.boosted,
+              applied: b.applied,
+              weight,
+              points: weight * b.applied,
+            };
+          }),
+          unscored: adj.unscored,
+          unadjusted: final,
+          delta: adjusted - final,
+          adjusted,
+          evidence: "provider",
+        }
+      : undefined;
 
   const usesInferred = playStyles.items.some((i) => i.evidence === "inferred");
   return {
@@ -100,5 +131,6 @@ export function scoreBreakdown(score: PlayerScore, mode: ScoringMode): ScoreBrea
       : detailedApplied || playStyles.points !== 0
         ? "consistency-checked"
         : "face-only",
+    ...(chemistry ? { chemistry } : {}),
   };
 }
