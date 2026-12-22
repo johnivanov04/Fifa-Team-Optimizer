@@ -42,6 +42,11 @@ architecture, roadmap and decisions.
   provider table that is **not verified in-game** (`fc27-club chemistry-styles`, then
   `optimize --objective chemistry-adjusted --chemistry-styles data/chemistry-styles.json`).
   See [docs/chemistry-adjusted-scoring.md](docs/chemistry-adjusted-scoring.md).
+- **Experimental**, hypothetical chemistry-style recommendations (Phase 4D): the best compatible
+  style per player, position and chemistry level, and an optional joint optimization of
+  lineup and styles (`optimize --objective chemistry-adjusted --style-policy optimize`). It
+  assumes every consumable is available, with no prices or inventory, and never changes your
+  club data.
 
 ## Install
 

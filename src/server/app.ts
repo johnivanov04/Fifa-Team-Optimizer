@@ -13,7 +13,14 @@ import { enrichPlayer, type EnrichedPlayer } from "../enrichment/enrich.js";
 import type { MetadataCatalog } from "../metadata/catalog.js";
 import { LocalFileProvider } from "../providers/localFile.js";
 import { getScoringProfile, SCORING_PROFILES } from "../scoring/profiles.js";
-import type { ScoringCard, ScoringMode, ScoringProfile } from "../scoring/types.js";
+import {
+  SCORING_POSITIONS,
+  type ScoringCard,
+  type ScoringMode,
+  type ScoringPosition,
+  type ScoringProfile,
+} from "../scoring/types.js";
+import { recommendStyles } from "../scoring/styleRecommendations.js";
 import {
   buildScoringReference,
   inferredPlayStyleMap,
@@ -21,6 +28,7 @@ import {
 } from "../enrichment/scoringReference.js";
 import { withDetailedReference } from "../scoring/faceModel.js";
 import {
+  CHEMISTRY_LEVELS,
   ChemistryStyleTableSchema,
   styleProblems,
   type ChemistryStyleTable,
@@ -55,6 +63,7 @@ import type {
   StatusDto,
   ScoringReferenceSummaryDto,
   ChemistryStylesSummaryDto,
+  PlayerStylesDto,
 } from "./api.js";
 import { buildCards, buildOverview, loadLocalCatalog, snapshotSummary } from "./club.js";
 import { BusyError, JobManager, type JobManagerOptions, type JobRecord } from "./jobs.js";
@@ -91,7 +100,9 @@ import {
   ResultInspectRequestSchema,
   SaveSquadRequestSchema,
   SNAPSHOT_ID,
+  StylesRequestSchema,
 } from "./validation.js";
+import { styleRecommendationDto } from "./styles.js";
 import type { JobInput } from "./workerProtocol.js";
 import type { z } from "zod";
 
@@ -186,6 +197,8 @@ function referenceSummary(r: ScoringReference): ScoringReferenceSummaryDto {
     inferredPlayStyleMappings: r.playStyles.mappings.length,
   };
 }
+
+const SCORING_POSITION_SET: ReadonlySet<string> = new Set(SCORING_POSITIONS);
 
 function scoringOf(r: StoredResult): ResultScoring {
   return r.scoring ?? { mode: "baseline", referenceId: null };
@@ -599,6 +612,11 @@ export class App {
         400,
         "The chemistry-adjusted objective has no chemistry weight (chemistry acts through the style boosts); send chemistryWeight 0 and use minChemistry for a requirement.",
       );
+    if (req.objective !== "chemistry-adjusted" && req.stylePolicy !== "equipped")
+      throw new HttpError(
+        400,
+        "Optimizing chemistry styles applies only to the chemistry-adjusted objective.",
+      );
     const profile = this.#profile(req.profileId);
     const formations: Formation[] = req.formationIds.map((id) => {
       const f = getFormation(id);
@@ -630,6 +648,7 @@ export class App {
           })();
     const input: JobInput = {
       ...scoring,
+      ...(styles ? { chemistryStyles: styles, stylePolicy: req.stylePolicy } : {}),
       players: snapshot.players,
       classifications: Object.entries(prefs.classifications).map(
         ([id, c]) => [Number(id), c] as const,
@@ -812,6 +831,8 @@ export class App {
         scoringCards: club.scoringCards,
         scoringReferenceId: reference?.id ?? null,
         chemistryStylesId: styles?.id ?? null,
+        chemistryStyles: styles,
+        stylePolicy: styles ? req.stylePolicy : "equipped",
         objective: req.objective,
         chemistryWeight: req.chemistryWeight,
         nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
@@ -828,6 +849,37 @@ export class App {
       if (err instanceof LineupRequestError) throw new HttpError(400, err.message);
       throw err;
     }
+  }
+
+  /**
+   * A card's compatible chemistry styles at every eligible position and
+   * chemistry 0-3 (EXPERIMENTAL; hypothetical, the card is never changed).
+   */
+  async styles(body: unknown): Promise<PlayerStylesDto> {
+    const req = parse(StylesRequestSchema, body);
+    const base = this.#profile(req.profileId);
+    const reference = await this.#reference(req.scoringMode);
+    const table = await this.#chemistryStyles(req.chemistryStylesId ?? null);
+    const club = await this.#clubView(req.snapshotId, base, req.scoringMode, reference, table);
+    const card = club.scoringCards.get(req.itemId);
+    const player = club.snapshot.players.find((p) => p.itemId === req.itemId);
+    if (!card || !player) throw new HttpError(404, "Card not found in this snapshot.");
+    const positions = player.positions.eligible.flatMap((position) => {
+      const levels = CHEMISTRY_LEVELS.flatMap((level) => {
+        if (!SCORING_POSITION_SET.has(position)) return [];
+        const rec = recommendStyles(
+          card,
+          position as ScoringPosition,
+          club.profile,
+          club.mode,
+          level,
+          table,
+        );
+        return rec ? [styleRecommendationDto(rec, club.mode)] : [];
+      });
+      return levels.length > 0 ? [{ position, levels }] : [];
+    });
+    return { itemId: req.itemId, tableId: table.id, scoringMode: club.mode, positions };
   }
 
   async inspect(body: unknown): Promise<InspectDto> {
@@ -864,6 +916,7 @@ export class App {
       chemistry: r.chemistry,
       lineup: r.lineup,
       eligibleCount: r.eligibleCount,
+      styles: r.styles ? styleRecommendationDto(r.styles, ctx.scoringMode ?? "baseline") : null,
       alternatives: r.alternatives.flatMap((a) => {
         const c = club.byId.get(a.itemId);
         return c
@@ -932,7 +985,12 @@ export class App {
       scoring: {
         mode: ctx.mode,
         referenceId: ctx.reference?.id ?? null,
-        ...(ctx.styles ? { chemistryStylesId: ctx.styles.id } : {}),
+        ...(ctx.styles
+          ? {
+              chemistryStylesId: ctx.styles.id,
+              stylePolicy: ctx.settings.stylePolicy ?? "equipped",
+            }
+          : {}),
       },
     };
     await this.state.saveResult(stored);
@@ -977,6 +1035,9 @@ export class App {
         scoringCards: club.scoringCards,
         scoringReferenceId: reference?.id ?? null,
         chemistryStylesId: styles?.id ?? null,
+        chemistryStyles: styles,
+        // Phase 4C results carry no policy: they used equipped styles, and still do.
+        stylePolicy: styles ? (scoring.stylePolicy ?? "equipped") : "equipped",
         objective: r.settings.objective,
         chemistryWeight: r.settings.chemistryWeight,
         nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
@@ -1033,7 +1094,7 @@ export class App {
   }
 
   async #scoringSummary(r: StoredResult): Promise<ResultRecordDto["scoring"]> {
-    const { mode, referenceId, chemistryStylesId } = scoringOf(r);
+    const { mode, referenceId, chemistryStylesId, stylePolicy } = scoringOf(r);
     const ref = referenceId ? await this.state.getReference(referenceId) : null;
     const styles = chemistryStylesId
       ? await this.state.getChemistryStyles(chemistryStylesId)
@@ -1042,6 +1103,8 @@ export class App {
       mode,
       reference: ref ? referenceSummary(ref) : null,
       chemistryStyles: styles ? stylesSummary(styles) : null,
+      stylePolicy:
+        r.settings.objective === "chemistry-adjusted" ? (stylePolicy ?? "equipped") : null,
     };
   }
 

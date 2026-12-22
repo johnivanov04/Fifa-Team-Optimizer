@@ -2,7 +2,7 @@
  * Optimizer settings as edited in the UI, and presets (pure data, no React).
  * Presets only change these settings; they add no optimization logic.
  */
-import type { OptimizeRequestDto, ScoringMode } from "../types.js";
+import type { OptimizeRequestDto, ScoringMode, StylePolicy } from "../types.js";
 
 export type SearchMode = "quick" | "standard" | "thorough" | "custom";
 
@@ -22,6 +22,8 @@ export interface OptimizerSettings {
   readonly strictChemistry: boolean;
   /** Scoring mode for club scores, optimization and lineup evaluation (default baseline). */
   readonly scoringMode: ScoringMode;
+  /** Chemistry-adjusted objective only: equipped styles (default) or optimized styles. */
+  readonly stylePolicy: StylePolicy;
 }
 
 export const DEFAULT_SETTINGS: OptimizerSettings = {
@@ -39,6 +41,7 @@ export const DEFAULT_SETTINGS: OptimizerSettings = {
   customSeconds: 20,
   strictChemistry: false,
   scoringMode: "baseline",
+  stylePolicy: "equipped",
 };
 
 export type PresetId =

@@ -26,6 +26,7 @@ function sideOf(s: SavedSquadDto): CompareSide {
     scoringMode: s.scoringMode,
     scoringReferenceId: s.lineup.scoringReferenceId,
     chemistryStylesId: s.lineup.chemistryStylesId ?? null,
+    stylePolicy: s.lineup.stylePolicy ?? "equipped",
   };
 }
 

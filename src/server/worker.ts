@@ -87,6 +87,9 @@ port.on("message", (msg: ToWorker) => {
       ruleset: FC27_RULESET,
       count: input.count,
       limits: { timeMs: input.timeLimitMs },
+      ...(input.chemistryStyles
+        ? { chemistryStyles: input.chemistryStyles, stylePolicy: input.stylePolicy ?? "equipped" }
+        : {}),
       club: input.club,
       solver: "auto",
       ...(highs ? { highs } : {}),

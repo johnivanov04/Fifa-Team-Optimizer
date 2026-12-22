@@ -22,7 +22,7 @@ import {
   faceConsistency,
   referenceOffset,
 } from "./faceModel.js";
-import { applyStyle, type ChemistryLevel } from "./chemistryStyles.js";
+import { applyStyle, type ChemistryLevel, type ChemistryStyle } from "./chemistryStyles.js";
 import type {
   ChemistryAdjustment,
   CodeRef,
@@ -50,7 +50,21 @@ export interface ScoreOptions {
    * Omitted: no adjustment (every other objective).
    */
   readonly chemistryLevel?: ChemistryLevel;
+  /**
+   * Score `chemistryAdjustment` with this style instead of the equipped one
+   * (a hypothetical recommendation; the card is never changed). Needs a
+   * chemistry level and a style view from the same table.
+   */
+  readonly styleOverride?: ChemistryStyle;
+  /**
+   * Also evaluate each of these styles at `chemistryLevel` (returned as
+   * `styleAlternatives`, in the same order). Weights are computed once.
+   */
+  readonly styleCandidates?: readonly ChemistryStyle[];
 }
+
+/** The 0-100 score contract, applied to every adjusted score. */
+const clampScore = (v: number): number => Math.max(0, Math.min(100, v));
 
 const validated = new WeakSet<ScoringProfile>();
 function assertValid(profile: ScoringProfile): void {
@@ -428,10 +442,24 @@ export function scorePlayer(
     physical(card, pos.considers.height, profile),
   ];
   const level = options.chemistryLevel;
-  const chem =
-    level === undefined
-      ? null
-      : chemistryAdjustment(card, level, weights, pos, profile, mixApplied);
+  // Shared by every style evaluated in this call (weights and the face check do not depend on the style).
+  let shared: StyleScoringBasis | undefined;
+  const basis = (): StyleScoringBasis =>
+    (shared ??= {
+      weights: attributeWeights(
+        card.face.kind,
+        weights,
+        pos.detailedWeights,
+        profile.bonuses.detailedBlend,
+        mixApplied,
+      ),
+      check: card.chemistryStyle?.detailed
+        ? faceConsistency(card.face, card.chemistryStyle.detailed)
+        : null,
+    });
+  const adjust = (style: ChemistryStyle | undefined) =>
+    level === undefined ? null : chemistryAdjustment(card, level, basis, style);
+  const chem = adjust(options.styleOverride);
   bonusComponents.push(
     chem === null
       ? component(
@@ -489,36 +517,54 @@ export function scorePlayer(
     limitations,
   );
   if (chem === null) return result;
+  // Both adjusted scores keep the 0-100 contract (the enriched one from its unclamped raw total).
+  const scored = (
+    a: Omit<ChemistryAdjustment, "baselineScore" | "enrichedScore">,
+  ): ChemistryAdjustment => ({
+    ...a,
+    baselineScore: clampScore(baseline + a.baselineDelta),
+    enrichedScore: clampScore(raw + a.enrichedDelta),
+  });
   return {
     ...result,
-    chemistryAdjustment: {
-      ...chem,
-      baselineScore: baseline + chem.baselineDelta,
-      enrichedScore: Math.max(0, Math.min(100, raw + chem.enrichedDelta)),
-    },
+    chemistryAdjustment: scored(chem),
+    ...(options.styleCandidates
+      ? {
+          styleAlternatives: options.styleCandidates.map((st) => {
+            const a = adjust(st);
+            if (a === null) throw new Error("Internal error: no chemistry level.");
+            return scored(a);
+          }),
+        }
+      : {}),
   };
 }
 
 /**
- * The equipped style's boosts at one chemistry level, weighted through the
- * face formulas (attributeWeights). Applied only to detailed attributes that
- * reproduce the card's own face attributes; anything else gives no boost and
- * a reason, never an estimate.
+ * The equipped style's (or, as a hypothetical, `override`'s) boosts at one
+ * chemistry level, weighted through the face formulas (attributeWeights).
+ * Applied only to detailed attributes that reproduce the card's own face
+ * attributes; anything else gives no boost and a reason, never an estimate.
  */
+interface StyleScoringBasis {
+  readonly weights: ReturnType<typeof attributeWeights>;
+  readonly check: ReturnType<typeof faceConsistency> | null;
+}
+
 function chemistryAdjustment(
   card: ScoringCard,
   level: ChemistryLevel,
-  weights: FaceWeights,
-  pos: PositionScoringProfile,
-  profile: ScoringProfile,
-  mixApplied: boolean,
+  basis: () => StyleScoringBasis,
+  override?: ChemistryStyle,
 ): Omit<ChemistryAdjustment, "baselineScore" | "enrichedScore"> {
   const view = card.chemistryStyle;
+  const hypothetical = override !== undefined && override.id !== view?.styleId;
   const none = (reason: string) => ({
     level,
     tableId: view?.tableId ?? null,
-    styleId: view?.styleId ?? null,
-    styleName: view?.style?.name ?? null,
+    styleId: override ? override.id : (view?.styleId ?? null),
+    styleName: override ? override.name : (view?.style?.name ?? null),
+    hypothetical,
     applied: false,
     reason,
     boosts: [],
@@ -527,8 +573,9 @@ function chemistryAdjustment(
     enrichedDelta: 0,
   });
   if (!view) return none("No chemistry-style table is loaded; no boost applied.");
-  const style = view.style;
-  if (view.styleId === null) return none("No equipped chemistry style is recorded for this card.");
+  const style = override ?? view.style;
+  if (!override && view.styleId === null)
+    return none("No equipped chemistry style is recorded for this card.");
   if (!style)
     return none(
       `Chemistry style ${String(view.styleId)} is not in table ${view.tableId}; no boost applied.`,
@@ -541,21 +588,15 @@ function chemistryAdjustment(
     return none(
       `${view.withheld ?? "No detailed attributes for this card."} Boosts need unboosted detailed attributes, so none is applied.`,
     );
-  const check = faceConsistency(card.face, view.detailed);
-  if (!check.consistent) return none(`${check.detail} Boosts are not applied to them.`);
+  const { check, weights: w } = basis();
+  if (!check?.consistent)
+    return none(`${check?.detail ?? "No consistency check."} Boosts are not applied to them.`);
   if (level === 0)
     return {
       ...none(`${style.name} at chemistry 0: no boost.`),
       applied: true,
     };
   const { boosts, missing } = applyStyle(style, level, view.detailed, view.maxAttribute);
-  const w = attributeWeights(
-    card.face.kind,
-    weights,
-    pos.detailedWeights,
-    profile.bonuses.detailedBlend,
-    mixApplied,
-  );
   const weighted: WeightedBoost[] = boosts.map((b) => ({
     ...b,
     baselineWeight: w.get(b.attribute)?.baseline ?? 0,
@@ -569,9 +610,10 @@ function chemistryAdjustment(
     tableId: view.tableId,
     styleId: style.id,
     styleName: style.name,
+    hypothetical,
     applied: true,
     reason:
-      `${style.name} at chemistry ${String(level)} (provider table ${view.tableId}, not verified in-game): ` +
+      `${hypothetical ? "Hypothetical " : ""}${style.name} at chemistry ${String(level)} (provider table ${view.tableId}, not verified in-game): ` +
       `${String(weighted.length)} attribute(s) boosted` +
       (capped > 0 ? `, ${String(capped)} limited by the ${String(view.maxAttribute)} cap` : "") +
       (missing.length > 0 ? `; ${missing.join(", ")} not scored (no base value)` : "") +

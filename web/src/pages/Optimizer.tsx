@@ -16,6 +16,7 @@ import {
   jobStateLabel,
   resultLabel,
   SCORING_MODE_LABEL,
+  STYLE_POLICY_LABEL,
   seconds,
 } from "../lib/format.js";
 import {
@@ -282,6 +283,37 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                 in-game. Chemistry counts only through those boosts (no chemistry weight); a minimum
                 chemistry still applies. Objective values are not comparable with other objectives.
               </p>
+            )}
+            {s.objective === "chemistry-adjusted" && (
+              <div className="field">
+                <span>Chemistry styles</span>
+                <Segmented
+                  label="Chemistry-style policy"
+                  value={s.stylePolicy}
+                  onChange={(v) => {
+                    set("stylePolicy", v);
+                  }}
+                  options={[
+                    {
+                      value: "equipped",
+                      label: "Use equipped styles",
+                      hint: "Each player keeps the chemistry style on the card (default)",
+                    },
+                    {
+                      value: "optimize",
+                      label: "Optimize styles",
+                      hint: "Experimental: each player is scored with the best compatible style for their slot and chemistry",
+                    },
+                  ]}
+                />
+                {s.stylePolicy === "optimize" && (
+                  <p className="muted small" role="note">
+                    <Badge tone="warn">Hypothetical</Badge> Assumes you can apply any compatible
+                    chemistry style (no prices or inventory). Your cards are not changed; the result
+                    lists the style changes it assumes.
+                  </p>
+                )}
+              </div>
             )}
             <div className="field">
               <span>Search</span>
@@ -649,6 +681,9 @@ function ResultPanel({
               data, not verified in-game). Objective values are not comparable with other
               objectives.
             </span>
+            <Badge tone={record.scoring.stylePolicy === "optimize" ? "warn" : "neutral"}>
+              {STYLE_POLICY_LABEL[record.scoring.stylePolicy ?? "equipped"]}
+            </Badge>
           </>
         )}
       </p>

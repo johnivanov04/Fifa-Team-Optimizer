@@ -135,3 +135,59 @@ test("the experimental chemistry-adjusted objective is labelled and explained", 
   await page.getByRole("radio", { name: "Balanced" }).click();
   expect(problems).toEqual([]);
 });
+
+test("chemistry-style recommendations and the optimized-styles policy are labelled", async ({
+  page,
+  baseURL,
+}) => {
+  const problems = guard(page, baseURL ?? "");
+  await ensureClub(page);
+
+  // Player details: compatible styles for a position and chemistry level.
+  await page.locator(".pcard").first().click();
+  const dialog = page.getByRole("dialog");
+  const recs = dialog.getByRole("region", { name: "Chemistry-style recommendation" });
+  await expect(recs.getByText("Recommended chemistry style")).toBeVisible();
+  await expect(recs.getByRole("table", { name: /compatible styles/ })).toBeVisible();
+  await dialog.getByLabel("Style chemistry level").selectOption("0");
+  await expect(recs.getByText("No change recommended.")).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await page.goto("/#/optimizer");
+  await page.getByRole("radio", { name: "Chem-adjusted" }).click();
+  await expect(page.getByRole("radio", { name: "Use equipped styles" })).toBeChecked();
+  await page.getByRole("radio", { name: "Optimize styles" }).click();
+  await expect(page.getByRole("note").getByText(/no prices or inventory/)).toBeVisible();
+  await page.getByRole("radio", { name: /Thorough/ }).click();
+  await page.getByRole("button", { name: "Generate XI" }).click();
+  await expect(page.getByText("Optimization finished.")).toBeVisible({ timeout: 45_000 });
+  await expect(
+    page.getByLabel("Scoring used").getByText("Optimized styles (hypothetical)"),
+  ).toBeVisible();
+
+  // Squad summary: equipped and recommended style for every starter.
+  const summary = page.getByRole("group", { name: "Chemistry styles" });
+  await expect(summary.getByLabel("Style summary")).toBeVisible();
+  await expect(
+    summary.getByRole("table", { name: "Equipped and recommended chemistry styles" }),
+  ).toBeVisible();
+
+  // Slot explanation: the top compatible styles for that slot and chemistry.
+  await page.locator(".pitch .mini").first().click();
+  const slot = page.getByRole("dialog");
+  await expect(slot.getByRole("region", { name: "Chemistry-style recommendation" })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // Chemistry versus quality: both policies at every minimum chemistry.
+  await page.getByRole("radio", { name: "Chemistry vs quality" }).click();
+  await page.getByRole("button", { name: /Run comparison \(14 searches\)/ }).click();
+  const frontier = page.getByRole("region", { name: "Chemistry versus quality" });
+  await expect(frontier.getByRole("table")).toHaveCount(2);
+  await expect(page.getByText("Comparing…")).toBeHidden({ timeout: 120_000 });
+  await expect(frontier.getByText(/optimal|no lineup reaches it/).first()).toBeVisible();
+
+  // Leave the defaults for the other tests.
+  await page.getByRole("radio", { name: "Use equipped styles" }).click();
+  await page.getByRole("radio", { name: "Balanced" }).click();
+  expect(problems).toEqual([]);
+});

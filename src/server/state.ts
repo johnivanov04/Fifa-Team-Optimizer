@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { ScoringReferenceSchema, type ScoringReference } from "../enrichment/scoringReference.js";
 import type { ScoringMode } from "../scoring/types.js";
+import type { StylePolicy } from "../scoring/styleRecommendations.js";
 import { ChemistryStyleTableSchema, type ChemistryStyleTable } from "../scoring/chemistryStyles.js";
 import type {
   DeclaredClassification,
@@ -112,6 +113,8 @@ export interface ResultScoring {
   readonly referenceId: string | null;
   /** Chemistry-adjusted objective only (absent otherwise). */
   readonly chemistryStylesId?: string | null;
+  /** Chemistry-adjusted objective only; absent in Phase 4C results, which used equipped styles. */
+  readonly stylePolicy?: StylePolicy;
 }
 
 const STYLES_ID = /^cs-[0-9a-f]{12}$/;

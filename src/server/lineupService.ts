@@ -6,7 +6,9 @@
  * for the whole squad, and the Phase 3 validator. Manual edits never carry an
  * optimality claim. Under the chemistry-adjusted objective every starter is
  * scored at the chemistry the engine gives it in THIS lineup, so a swap that
- * changes anyone's chemistry changes their score too.
+ * changes anyone's chemistry changes their score too, and (under the
+ * "optimize" style policy) its recommended style is chosen again for the new
+ * slot and chemistry.
  */
 import { calculateChemistry } from "../chemistry/engine.js";
 import { FC27_RULESET } from "../chemistry/rules.js";
@@ -27,8 +29,18 @@ import type {
   RecommendedLineup,
   SlotChemistryAdjustment,
 } from "../optimizer/types.js";
+import { slotStyleAdjustment, summarizeStyles } from "../optimizer/styleSummary.js";
 import { adjustedModeScore, modeScore, scorePlayer } from "../scoring/engine.js";
-import type { ChemistryLevel } from "../scoring/chemistryStyles.js";
+import {
+  findStyle,
+  type ChemistryLevel,
+  type ChemistryStyleTable,
+} from "../scoring/chemistryStyles.js";
+import {
+  recommendStyles,
+  type StylePolicy,
+  type StyleRecommendation,
+} from "../scoring/styleRecommendations.js";
 import {
   SCORING_POSITIONS,
   type PlayerScore,
@@ -68,6 +80,10 @@ export interface LineupContext {
   readonly scoringReferenceId?: string | null;
   /** Chemistry-adjusted objective: the style table the scoring cards carry. */
   readonly chemistryStylesId?: string | null;
+  /** Chemistry-adjusted objective: that table (style recommendations need it). */
+  readonly chemistryStyles?: ChemistryStyleTable | null;
+  /** Chemistry-adjusted objective: the style policy (default equipped, as in Phase 4C). */
+  readonly stylePolicy?: StylePolicy;
 }
 
 /** Constraints a manual replacement must respect (mirrors the optimizer's). */
@@ -134,19 +150,62 @@ const adjustedObjective = (ctx: LineupContext) => ctx.objective === "chemistry-a
 const levelOf = (chem: number): ChemistryLevel =>
   (chem <= 0 ? 0 : chem >= 3 ? 3 : Math.round(chem)) as ChemistryLevel;
 
-/** The PlayerScore behind a slot: with the style boosts at `chem` under the chemistry-adjusted objective. */
+const policyOf = (ctx: LineupContext): StylePolicy => ctx.stylePolicy ?? "equipped";
+
+/** Recommendations are pure in (context, card, position, level): cached per context. */
+const recCache = new WeakMap<LineupContext, Map<string, StyleRecommendation | null>>();
+
+/** Style recommendation for a card at a position and chemistry (chemistry-adjusted with a table). */
+export function recommendationOf(
+  card: OptimizerCard,
+  position: string,
+  ctx: LineupContext,
+  chem: number,
+): StyleRecommendation | null {
+  const table = ctx.chemistryStyles;
+  if (!adjustedObjective(ctx) || !table) return null;
+  if (!card.chemistry.eligiblePositions.includes(position) || !SCORING.has(position)) return null;
+  let cache = recCache.get(ctx);
+  if (!cache) {
+    cache = new Map();
+    recCache.set(ctx, cache);
+  }
+  const level = levelOf(chem);
+  const k = `${String(card.itemId)}|${position}|${String(level)}`;
+  const hit = cache.get(k);
+  if (hit !== undefined) return hit;
+  const v = recommendStyles(
+    card.scoring,
+    position as ScoringPosition,
+    ctx.profile,
+    ctx.scoringMode ?? "baseline",
+    level,
+    table,
+  );
+  cache.set(k, v);
+  return v;
+}
+
+/**
+ * The PlayerScore behind a slot: with the style boosts at `chem` under the
+ * chemistry-adjusted objective (the recommended style under "optimize").
+ */
 function slotScore(
   card: OptimizerCard,
   position: ScoringPosition,
   ctx: LineupContext,
   chem: number,
 ): PlayerScore {
-  return scorePlayer(
-    card.scoring,
-    position,
-    ctx.profile,
-    adjustedObjective(ctx) ? { chemistryLevel: levelOf(chem) } : {},
-  );
+  if (!adjustedObjective(ctx)) return scorePlayer(card.scoring, position, ctx.profile);
+  const rec = policyOf(ctx) === "optimize" ? recommendationOf(card, position, ctx, chem) : null;
+  const override =
+    rec?.best.change && ctx.chemistryStyles
+      ? (findStyle(ctx.chemistryStyles, rec.best.styleId) ?? undefined)
+      : undefined;
+  return scorePlayer(card.scoring, position, ctx.profile, {
+    chemistryLevel: levelOf(chem),
+    ...(override ? { styleOverride: override } : {}),
+  });
 }
 
 /**
@@ -162,7 +221,9 @@ function scoreOf(
   if (!card.chemistry.eligiblePositions.includes(position) || !SCORING.has(position)) return null;
   const s = slotScore(card, position as ScoringPosition, ctx, chem);
   const mode = ctx.scoringMode ?? "baseline";
-  return adjustedObjective(ctx) ? adjustedModeScore(s, mode) : modeScore(s, mode);
+  if (!adjustedObjective(ctx)) return modeScore(s, mode);
+  // The style scored by slotScore is the policy's style, so both agree (checked in tests).
+  return adjustedModeScore(s, mode);
 }
 
 /** How a chemistry-adjusted slot score was reached (null for every other objective). */
@@ -178,16 +239,21 @@ function adjustmentOf(
   const mode = ctx.scoringMode ?? "baseline";
   const unadjusted = modeScore(s, mode);
   const adjusted = adjustedModeScore(s, mode);
-  const a = s.chemistryAdjustment;
-  if (unadjusted === null || adjusted === null || !a) return null;
-  return {
+  if (unadjusted === null || adjusted === null || !s.chemistryAdjustment) return null;
+  // slotStyleAdjustment checks that the score is the policy's style score.
+  const rec = recommendationOf(card, position, ctx, chem);
+  return slotStyleAdjustment({
+    card: card.scoring,
+    position: position as ScoringPosition,
+    profile: ctx.profile,
+    mode,
+    level: levelOf(chem),
+    policy: policyOf(ctx),
+    score: adjusted,
     unadjusted,
-    delta: adjusted - unadjusted,
-    styleId: a.styleId,
-    styleName: a.styleName,
-    applied: a.applied,
-    reason: a.reason,
-  };
+    recommendation: rec,
+    ...(ctx.chemistryStyles ? { table: ctx.chemistryStyles } : {}),
+  });
 }
 
 function loanPolicyFor(p: "exclude" | "active" | undefined): LoanPolicy {
@@ -215,6 +281,20 @@ function metrics(
   });
   // Out-of-position cards contribute 0, as in the optimizer (where they cannot occur).
   const mean = perSlot.reduce((n, s) => n + (s.score ?? 0), 0) / ctx.formation.slots.length;
+  const styleSummary =
+    adjustedObjective(ctx) && ctx.chemistryStyles
+      ? summarizeStyles(
+          policyOf(ctx),
+          perSlot.map((s, i) => ({
+            slotId: s.slotId,
+            itemId: ordered[i]?.itemId ?? 0,
+            position: ctx.formation.slots[i]?.position ?? "",
+            chemistry: s.chemistry,
+            positionalScore: s.score ?? 0,
+            chemistryAdjustment: s.adjustment,
+          })),
+        )
+      : null;
   const validation = validateLineup(lineup, {
     loanPolicy: loanPolicyFor(ctx.loanPolicy),
     nowEpochSeconds: ctx.nowEpochSeconds,
@@ -226,6 +306,7 @@ function metrics(
       chemistry: chem.total,
       objective: mean + chemistryCoefficient(ctx.objective, ctx.chemistryWeight) * chem.total,
       perSlot,
+      ...(adjustedObjective(ctx) ? { styleSummary } : {}),
       provisional: chem.provisional,
       assumptions: chem.assumptions,
       valid: validation.valid,
@@ -375,6 +456,8 @@ export function displayFromSolver(
     scoringMode: scoring.mode,
     scoringReferenceId: scoring.referenceId,
     ...(scoring.chemistryStylesId ? { chemistryStylesId: scoring.chemistryStylesId } : {}),
+    ...(l.stylePolicy ? { stylePolicy: l.stylePolicy } : {}),
+    ...(l.styleSummary !== undefined ? { styleSummary: l.styleSummary } : {}),
     chemistryProvisional: l.chemistryProvisional,
     chemistryAssumptions: l.chemistryAssumptions,
     valid: l.validation.valid,
@@ -432,7 +515,13 @@ export function displayEdited(
     profileVersion: ctx.profile.version,
     scoringMode: ctx.scoringMode ?? "baseline",
     scoringReferenceId: ctx.scoringReferenceId ?? null,
-    ...(adjustedObjective(ctx) ? { chemistryStylesId: ctx.chemistryStylesId ?? null } : {}),
+    ...(adjustedObjective(ctx)
+      ? {
+          chemistryStylesId: ctx.chemistryStylesId ?? null,
+          stylePolicy: policyOf(ctx),
+          styleSummary: m.dto.styleSummary ?? null,
+        }
+      : {}),
     chemistryProvisional: m.dto.provisional,
     chemistryAssumptions: m.dto.assumptions,
     valid: m.dto.valid,
@@ -450,6 +539,8 @@ export interface SlotInspection {
   readonly chemistry: SquadChemistryResult["players"][number];
   readonly lineup: LineupMetricsDto;
   readonly eligibleCount: number;
+  /** Chemistry-adjusted with a style table: compatible styles for this slot at its chemistry. */
+  readonly styles: StyleRecommendation | null;
   readonly alternatives: readonly {
     readonly itemId: number;
     readonly score: number;
@@ -512,6 +603,7 @@ export function inspect(
     chemistry: pc,
     lineup: base.dto,
     eligibleCount: eligible.length,
+    styles: recommendationOf(card, slot.position, ctx, pc.points),
     alternatives,
   };
 }

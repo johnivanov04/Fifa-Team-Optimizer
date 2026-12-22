@@ -4,7 +4,7 @@
  * scoring mode and scoring reference) and objective; chemistry, ratings and
  * players are always comparable.
  */
-import type { DisplayLineupDto, ObjectiveMode, ScoringMode } from "../types.js";
+import type { DisplayLineupDto, ObjectiveMode, ScoringMode, StylePolicy } from "../types.js";
 import { SCORING_MODE_LABEL } from "./format.js";
 
 export interface CompareSide {
@@ -20,6 +20,8 @@ export interface CompareSide {
   readonly scoringReferenceId: string | null;
   /** Chemistry-adjusted lineups: the frozen style table (null otherwise). */
   readonly chemistryStylesId?: string | null;
+  /** Chemistry-adjusted lineups: equipped (default) or optimized (hypothetical) styles. */
+  readonly stylePolicy?: StylePolicy;
 }
 
 export interface SlotDiff {
@@ -85,9 +87,19 @@ export function compareLineups(A: CompareSide, B: CompareSide): LineupComparison
   const aIds = new Set(a.slots.map((s) => s.itemId));
   const bIds = new Set(b.slots.map((s) => s.itemId));
   const sameFormation = a.formation.id === b.formation.id;
-  // Chemistry-adjusted scores include style boosts: comparable only with the same table.
-  const adjA = A.objective === "chemistry-adjusted" ? (A.chemistryStylesId ?? "?") : null;
-  const adjB = B.objective === "chemistry-adjusted" ? (B.chemistryStylesId ?? "?") : null;
+  // Chemistry-adjusted scores include style boosts: comparable only with the same
+  // table and the same style policy (optimized styles are hypothetical).
+  const adjKey = (S: CompareSide) =>
+    S.objective === "chemistry-adjusted"
+      ? `${S.chemistryStylesId ?? "?"}|${S.stylePolicy ?? "equipped"}`
+      : null;
+  const adjA = adjKey(A);
+  const adjB = adjKey(B);
+  const policyOnly =
+    adjA !== null &&
+    adjB !== null &&
+    A.chemistryStylesId === B.chemistryStylesId &&
+    (A.stylePolicy ?? "equipped") !== (B.stylePolicy ?? "equipped");
   const sameMode =
     A.scoringMode === B.scoringMode &&
     A.scoringReferenceId === B.scoringReferenceId &&
@@ -127,7 +139,12 @@ export function compareLineups(A: CompareSide, B: CompareSide): LineupComparison
   const avgRatingDelta = avg(b.slots.map((s) => s.rating)) - avg(a.slots.map((s) => s.rating));
 
   let tradeoff: string;
-  if (scoreDelta === null && !sameMode) {
+  if (scoreDelta === null && policyOnly && A.scoringMode === B.scoringMode) {
+    tradeoff =
+      `One lineup is scored with equipped chemistry styles and the other with optimized (hypothetical) styles, ` +
+      `so their positional scores are not compared directly; the lineup's style summary shows the gain from styles alone. ` +
+      `${B.label} has ${fmt(chemistryDelta, 0)} chemistry and ${fmt(avgRatingDelta, 1)} average OVR relative to ${A.label}.`;
+  } else if (scoreDelta === null && !sameMode) {
     tradeoff =
       `These lineups were scored in different scoring modes (${SCORING_MODE_LABEL[A.scoringMode]} vs ${SCORING_MODE_LABEL[B.scoringMode]}` +
       (adjA !== adjB

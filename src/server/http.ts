@@ -131,6 +131,7 @@ function routes(app: App): Route[] {
       return json(await app.cancel(p(params)));
     }),
     r("POST", "/api/lineup/evaluate", async ({ body }) => json(await app.evaluate(await body()))),
+    r("POST", "/api/styles/recommend", async ({ body }) => json(await app.styles(await body()))),
     r("POST", "/api/lineup/inspect", async ({ body }) => json(await app.inspect(await body()))),
     r("GET", "/api/optimizations/recent", async () => json(await app.recent())),
     // "latest" is matched before ":id" (route order matters).

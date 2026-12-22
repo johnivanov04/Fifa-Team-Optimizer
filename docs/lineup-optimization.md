@@ -34,7 +34,10 @@ equipped chemistry style's boosts at their individual chemistry, from a local
 provider table that is not verified in-game. It needs that table, adds no
 chemistry term, and keeps every constraint. See
 [chemistry-adjusted-scoring.md](chemistry-adjusted-scoring.md) for the model and
-the exact MIP and branch-and-bound formulations.
+the exact MIP and branch-and-bound formulations. With the optional,
+hypothetical `optimize` style policy (Phase 4D), s_k(c, slot) is instead the
+best score over every compatible style; that is exact because a style affects
+only its own card and never chemistry.
 
 _chem(S)_ is the Phase 3 squad chemistry of the **set** of selected cards. It
 is a squad-level function, never a per-player score. Because every selected
@@ -408,4 +411,5 @@ would lower the overall objective.
   incomplete (91 of 554 cards).
 - Chemistry for cards without a declared classification is provisional, and
   this is flagged. Strict mode excludes such cards.
-- Chemistry-style attribute boosts are not modelled.
+- Chemistry-style attribute boosts are modelled only by the experimental
+  chemistry-adjusted objective, from an unverified provider table.

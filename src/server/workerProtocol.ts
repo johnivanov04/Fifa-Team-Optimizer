@@ -7,6 +7,9 @@ import type { ObjectiveMode, OptimizationResult } from "../optimizer/types.js";
 import type { DetailedReference, ScoringCard, ScoringMode } from "../scoring/types.js";
 import type { DeclaredClassification } from "./api.js";
 
+import type { ChemistryStyleTable } from "../scoring/chemistryStyles.js";
+import type { StylePolicy } from "../scoring/styleRecommendations.js";
+
 /** Everything the worker needs, as structured-clone-safe data. */
 export interface JobInput {
   readonly players: readonly OwnedPlayer[];
@@ -32,6 +35,9 @@ export interface JobInput {
   readonly scoringCards?: readonly (readonly [number, ScoringCard])[];
   /** Enhanced modes: the frozen detailed-adjustment reference. */
   readonly detailedReference?: DetailedReference;
+  /** Chemistry-adjusted objective: the style table and policy (default equipped). */
+  readonly chemistryStyles?: ChemistryStyleTable;
+  readonly stylePolicy?: StylePolicy;
   /** Test-only: block without polling the cancel flag (honoured only when enabled). */
   readonly testHangMs?: number;
 }

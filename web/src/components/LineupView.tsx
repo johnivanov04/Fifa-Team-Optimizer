@@ -27,6 +27,7 @@ import type {
   OptimizationResult,
   OptimizeRequestDto,
 } from "../types.js";
+import { StyleOptions, StyleSummaryPanel } from "./ChemistryStyles.js";
 import { Pitch } from "./Pitch.js";
 import { displayName } from "./PlayerCard.js";
 import { Badge, Banner, ChemPips, Drawer, Segmented, Spinner, Stat } from "./ui.js";
@@ -336,6 +337,7 @@ export function LineupView({
             onOpen={setSlotId}
             lockedSlots={lockedSlots}
           />
+          <StyleSummaryPanel lineup={lineup} cards={source.cards} />
         </div>
         {slotId !== null && (
           <SlotPanel
@@ -455,7 +457,12 @@ function SlotPanel({
           manager: lineup.manager,
           profileId: lineup.profileId,
           scoringMode: lineup.scoringMode,
-          ...(lineup.chemistryStylesId ? { chemistryStylesId: lineup.chemistryStylesId } : {}),
+          ...(lineup.chemistryStylesId
+            ? {
+                chemistryStylesId: lineup.chemistryStylesId,
+                stylePolicy: lineup.stylePolicy ?? "equipped",
+              }
+            : {}),
           objective: source.settings.objective,
           chemistryWeight: source.settings.chemistryWeight,
           slotId,
@@ -647,6 +654,7 @@ function PlayerTab({
 
       <h3 className="detail-h">Positional score explanation</h3>
       {data.breakdown && <ScoreBreakdown b={data.breakdown} />}
+      {data.styles && <StyleOptions rec={data.styles} />}
       <p className="muted small">{data.score.explanation.summary}</p>
       <table className="table table-compact">
         <caption className="sr-only">Baseline score terms (face attributes)</caption>

@@ -63,7 +63,10 @@ export function CrossEvaluation({
               chemistryWeight: r.record.settings.chemistryWeight,
               scoringMode: col,
               ...(r.record.scoring.chemistryStyles
-                ? { chemistryStylesId: r.record.scoring.chemistryStyles.id }
+                ? {
+                    chemistryStylesId: r.record.scoring.chemistryStyles.id,
+                    stylePolicy: r.record.scoring.stylePolicy ?? "equipped",
+                  }
                 : {}),
             });
             out[key(r.mode, col)] = { metrics, error: null };

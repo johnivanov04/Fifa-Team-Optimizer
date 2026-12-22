@@ -93,6 +93,8 @@ export function toRequest(
     strictChemistry: s.strictChemistry,
     purpose: options.purpose ?? "main",
     scoringMode: s.scoringMode,
+    // Style policies apply to the chemistry-adjusted objective only.
+    stylePolicy: s.objective === "chemistry-adjusted" ? s.stylePolicy : "equipped",
   };
 }
 

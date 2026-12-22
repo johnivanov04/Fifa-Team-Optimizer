@@ -23,6 +23,8 @@ export const ObjectiveSchema = z.enum([
   "chemistry-adjusted",
 ]);
 const profileId = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
+const STYLES_ID = z.string().regex(/^cs-[0-9a-f]{12}$/);
+const STYLE_POLICY = z.enum(["equipped", "optimize"]);
 const formationId = z.string().regex(/^[0-9A-Za-z() -]{1,20}$/);
 
 export const OptimizeRequestSchema = z.strictObject({
@@ -43,6 +45,7 @@ export const OptimizeRequestSchema = z.strictObject({
   strictChemistry: z.boolean(),
   purpose: z.enum(["main", "comparison"]).default("main"),
   scoringMode: z.enum(SCORING_MODES).default("baseline"),
+  stylePolicy: STYLE_POLICY.default("equipped"),
 });
 
 const slots = z.array(z.strictObject({ slotId, itemId })).length(11);
@@ -57,11 +60,18 @@ export const LineupRequestSchema = z.strictObject({
   chemistryWeight: z.number().min(0).max(100),
   scoringMode: z.enum(SCORING_MODES).default("baseline"),
   /** Chemistry-adjusted objective: the frozen style table (default: the local table). */
-  chemistryStylesId: z
-    .string()
-    .regex(/^cs-[0-9a-f]{12}$/)
-    .nullable()
-    .optional(),
+  chemistryStylesId: STYLES_ID.nullable().optional(),
+  /** Chemistry-adjusted objective: the style policy (default equipped). */
+  stylePolicy: STYLE_POLICY.default("equipped"),
+});
+
+export const StylesRequestSchema = z.strictObject({
+  /** Null: the latest snapshot. */
+  snapshotId: id(SNAPSHOT_ID).nullable(),
+  itemId,
+  profileId,
+  scoringMode: z.enum(SCORING_MODES).default("baseline"),
+  chemistryStylesId: STYLES_ID.nullable().optional(),
 });
 
 export const InspectRequestSchema = LineupRequestSchema.extend({

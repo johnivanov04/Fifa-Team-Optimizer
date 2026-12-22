@@ -13,6 +13,8 @@ import type {
 } from "../chemistry/types.js";
 import type { LineupValidation } from "../chemistry/validate.js";
 import type { ScoringCard, ScoringProfile } from "../scoring/types.js";
+import type { ChemistryStyleTable } from "../scoring/chemistryStyles.js";
+import type { StylePolicy } from "../scoring/styleRecommendations.js";
 import type { HighsInstance } from "./highs.js";
 
 export type SolverChoice = "branch-and-bound" | "highs" | "auto";
@@ -58,6 +60,15 @@ export type ScoreSource = "baseline" | "rating" | "enhanced-conservative" | "enh
 
 export interface OptimizeRequest {
   readonly cards: readonly OptimizerCard[];
+  /**
+   * Chemistry-adjusted objective only. "equipped" (default): each card's own
+   * style (Phase 4C). "optimize" (EXPERIMENTAL): each card at the best
+   * compatible style for its slot and chemistry, assuming every compatible
+   * consumable is available (no prices or inventory); needs `chemistryStyles`.
+   */
+  readonly stylePolicy?: StylePolicy;
+  /** The style table the cards' style views use (recommendations; required for "optimize"). */
+  readonly chemistryStyles?: ChemistryStyleTable;
   readonly formations: readonly Formation[];
   readonly scoringProfile: ScoringProfile;
   readonly scoreSource?: ScoreSource;
@@ -174,6 +185,23 @@ export interface SlotResult {
 }
 
 export interface SlotChemistryAdjustment {
+  /**
+   * Which style `positionalScore` uses: the equipped one, or a recommended
+   * (hypothetical) one under the "optimize" policy. Absent before Phase 4D: equipped.
+   */
+  readonly styleSource?: "equipped" | "recommended";
+  /** The equipped style's score at this slot and chemistry (Phase 4D). */
+  readonly equipped?: {
+    readonly styleId: number | null;
+    readonly styleName: string | null;
+    readonly score: number;
+    readonly applied: boolean;
+  };
+  /**
+   * The best compatible style here (Phase 4D; null without a style table).
+   * A recommendation only: the owned card is never changed.
+   */
+  readonly recommended?: SlotStyleRecommendation | null;
   /** The positional score without chemistry-style boosts. */
   readonly unadjusted: number;
   /** positionalScore − unadjusted. */
@@ -183,6 +211,45 @@ export interface SlotChemistryAdjustment {
   /** Whether the boosts could be evaluated for this card (false: no boost, see reason). */
   readonly applied: boolean;
   readonly reason: string;
+}
+
+export interface SlotStyleRecommendation {
+  /** False: no compatible, consistency-checked detail (see reason); the equipped style is kept. */
+  readonly available: boolean;
+  readonly reason: string;
+  readonly styleId: number | null;
+  readonly styleName: string | null;
+  readonly score: number;
+  /** score − the equipped style's score (0 when no change). */
+  readonly improvement: number;
+  readonly change: boolean;
+}
+
+/** Squad-level style recommendations under one scoring model (chemistry-adjusted lineups). */
+export interface StyleSummary {
+  readonly policy: StylePolicy;
+  /** Mean positional score with every equipped style, and with every recommended style. */
+  readonly equippedMean: number;
+  readonly recommendedMean: number;
+  /** recommendedMean − equippedMean: the gain from changing styles alone (same XI, same chemistry). */
+  readonly meanImprovement: number;
+  readonly changes: readonly {
+    readonly slotId: string;
+    readonly itemId: number;
+    readonly position: string;
+    readonly chemistry: number;
+    readonly from: { readonly styleId: number | null; readonly styleName: string | null };
+    readonly to: { readonly styleId: number | null; readonly styleName: string | null };
+    readonly equippedScore: number;
+    readonly recommendedScore: number;
+    readonly improvement: number;
+  }[];
+  /** Starters no recommendation could be made for, with the reason. */
+  readonly unavailable: readonly {
+    readonly slotId: string;
+    readonly itemId: number;
+    readonly reason: string;
+  }[];
 }
 
 export interface RecommendedLineup {
@@ -204,6 +271,10 @@ export interface RecommendedLineup {
   readonly scoreSource: ScoreSource;
   /** The chemistry-style table behind a chemistry-adjusted lineup (null otherwise). */
   readonly chemistryStyleTableId: string | null;
+  /** Chemistry-adjusted lineups (Phase 4D): the style policy the scores use. */
+  readonly stylePolicy?: StylePolicy;
+  /** Chemistry-adjusted lineups with a style table (Phase 4D): recommended style changes. */
+  readonly styleSummary?: StyleSummary | null;
   /** "optimal": best under the model given the constraints and earlier alternatives. */
   readonly optimality: "optimal" | "feasible";
   readonly chemistryProvisional: boolean;

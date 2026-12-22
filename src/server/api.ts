@@ -14,8 +14,13 @@ import type {
   OptimizationResult,
   ObjectiveMode,
   SlotChemistryAdjustment,
+  StyleSummary,
 } from "../optimizer/types.js";
 import type { PlayerScore, ScoringMode } from "../scoring/types.js";
+import type { StylePolicy } from "../scoring/styleRecommendations.js";
+
+export type { StylePolicy } from "../scoring/styleRecommendations.js";
+export type { StyleSummary } from "../optimizer/types.js";
 
 export type { ScoringMode } from "../scoring/types.js";
 import type { PlayerChemistryResult } from "../chemistry/types.js";
@@ -198,6 +203,8 @@ export interface ScoreBreakdownDto {
     readonly level: number;
     readonly tableId: string | null;
     readonly style: { readonly id: number | null; readonly name: string | null };
+    /** True when the style is a recommendation scored as if applied (not the equipped one). */
+    readonly hypothetical?: boolean;
     readonly applied: boolean;
     readonly reason: string;
     readonly boosts: readonly {
@@ -406,6 +413,8 @@ export interface OptimizeRequestDto {
   readonly purpose?: "main" | "comparison";
   /** Absent in results saved before Phase 4B-B: baseline. */
   readonly scoringMode?: ScoringMode;
+  /** Chemistry-adjusted objective only. Absent before Phase 4D: equipped. */
+  readonly stylePolicy?: StylePolicy;
 }
 
 export type JobState =
@@ -478,6 +487,8 @@ export interface LineupRequestDto {
   readonly scoringMode?: ScoringMode;
   /** Chemistry-adjusted objective: the frozen style table (default: the local table). */
   readonly chemistryStylesId?: string | null;
+  /** Chemistry-adjusted objective: the style policy (default equipped). */
+  readonly stylePolicy?: StylePolicy;
 }
 
 export interface LineupMetricsDto {
@@ -491,6 +502,8 @@ export interface LineupMetricsDto {
     /** Chemistry-adjusted objective only (null otherwise). */
     readonly adjustment: SlotAdjustmentDto | null;
   }[];
+  /** Chemistry-adjusted objective with a style table: recommended style changes. */
+  readonly styleSummary?: StyleSummary | null;
   readonly provisional: boolean;
   readonly assumptions: readonly string[];
   readonly valid: boolean;
@@ -531,6 +544,84 @@ export interface InspectDto {
   readonly alternatives: readonly AlternativeDto[];
   /** Number of eligible cards for the position not in the XI (the list may be capped). */
   readonly eligibleCount: number;
+  /** Chemistry-adjusted lineups: compatible styles for this slot at its chemistry (top five). */
+  readonly styles?: StyleRecommendationDto | null;
+}
+
+/** One compatible chemistry style for a card, slot and chemistry (EXPERIMENTAL, provider boosts). */
+export interface StyleOptionDto {
+  readonly styleId: number;
+  readonly styleName: string;
+  readonly equipped: boolean;
+  /** Adjusted positional score with this style. */
+  readonly score: number;
+  /** score − unadjusted score. */
+  readonly delta: number;
+  /** score − the equipped style's score. */
+  readonly improvement: number;
+  readonly boosts: readonly {
+    readonly attribute: string;
+    readonly base: number;
+    readonly boost: number;
+    readonly boosted: number;
+    /** boosted − base (what the 99 cap leaves). */
+    readonly applied: number;
+    /** Points per attribute point in this scoring mode. */
+    readonly weight: number;
+    readonly points: number;
+  }[];
+  readonly unscored: readonly string[];
+}
+
+export interface StyleRecommendationDto {
+  readonly level: number;
+  readonly position: string;
+  readonly scoringMode: ScoringMode;
+  readonly tableId: string;
+  readonly evidence: "provider";
+  readonly unadjusted: number;
+  /** False: no compatible, consistency-checked detail; nothing is recommended (see reason). */
+  readonly available: boolean;
+  readonly reason: string;
+  readonly equipped: {
+    readonly styleId: number | null;
+    readonly styleName: string | null;
+    readonly score: number;
+    readonly applied: boolean;
+    readonly reason: string;
+  };
+  readonly best: {
+    readonly styleId: number | null;
+    readonly styleName: string | null;
+    readonly score: number;
+    readonly improvement: number;
+    readonly change: boolean;
+  };
+  /** The best compatible styles (at most five), best first. */
+  readonly top: readonly StyleOptionDto[];
+  /** Number of compatible styles ranked. */
+  readonly compatible: number;
+}
+
+export interface StyleRecommendationsRequestDto {
+  /** Null: the latest snapshot. */
+  readonly snapshotId: string | null;
+  readonly itemId: number;
+  readonly profileId: string;
+  readonly scoringMode?: ScoringMode;
+  /** Default: the local table. */
+  readonly chemistryStylesId?: string | null;
+}
+
+/** A card's style recommendations at every eligible position and chemistry 0-3. */
+export interface PlayerStylesDto {
+  readonly itemId: number;
+  readonly tableId: string;
+  readonly scoringMode: ScoringMode;
+  readonly positions: readonly {
+    readonly position: string;
+    readonly levels: readonly StyleRecommendationDto[];
+  }[];
 }
 
 /** "edited": changed by hand; never carries an optimality claim. */
@@ -578,6 +669,10 @@ export interface DisplayLineupDto {
   readonly scoringReferenceId: string | null;
   /** Frozen chemistry-style table of a chemistry-adjusted lineup (absent or null otherwise). */
   readonly chemistryStylesId?: string | null;
+  /** Chemistry-adjusted lineups (Phase 4D): the style policy behind the scores. */
+  readonly stylePolicy?: StylePolicy;
+  /** Chemistry-adjusted lineups (Phase 4D): recommended style changes, never applied to the cards. */
+  readonly styleSummary?: StyleSummary | null;
   readonly chemistryProvisional: boolean;
   readonly chemistryAssumptions: readonly string[];
   readonly valid: boolean;
@@ -619,6 +714,8 @@ export interface ResultRecordDto {
     readonly reference: ScoringReferenceSummaryDto | null;
     /** Chemistry-adjusted results: the frozen style table (null otherwise). */
     readonly chemistryStyles: ChemistryStylesSummaryDto | null;
+    /** Chemistry-adjusted results: the style policy (equipped for Phase 4C results); null otherwise. */
+    readonly stylePolicy: StylePolicy | null;
   };
   /** The original solver result, unchanged. */
   readonly result: OptimizationViewDto;

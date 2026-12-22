@@ -25,6 +25,8 @@ import type {
   SaveSquadRequestDto,
   SnapshotsDto,
   StatusDto,
+  StyleRecommendationsRequestDto,
+  PlayerStylesDto,
   ScoringMode,
 } from "./types.js";
 
@@ -96,6 +98,8 @@ export const api = {
   cancel: (id: string) => call<JobDto>("POST", `/api/jobs/${encodeURIComponent(id)}/cancel`),
   evaluate: (req: LineupRequestDto) => call<LineupMetricsDto>("POST", "/api/lineup/evaluate", req),
   inspect: (req: InspectRequestDto) => call<InspectDto>("POST", "/api/lineup/inspect", req),
+  styles: (req: StyleRecommendationsRequestDto) =>
+    call<PlayerStylesDto>("POST", "/api/styles/recommend", req),
   recent: () => call<RecentOptimizationDto[]>("GET", "/api/optimizations/recent"),
   squads: () => call<SavedSquadSummaryDto[]>("GET", "/api/squads"),
   squad: (id: string) => call<SavedSquadDto>("GET", `/api/squads/${encodeURIComponent(id)}`),

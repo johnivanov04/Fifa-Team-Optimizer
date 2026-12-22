@@ -94,6 +94,7 @@ export function scoreBreakdown(score: PlayerScore, mode: ScoringMode): ScoreBrea
           level: adj.level,
           tableId: adj.tableId,
           style: { id: adj.styleId, name: adj.styleName },
+          hypothetical: adj.hypothetical,
           applied: adj.applied,
           reason: adj.reason,
           boosts: adj.boosts.map((b) => {

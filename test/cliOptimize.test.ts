@@ -318,6 +318,52 @@ describe("CLI optimize", () => {
     });
   });
 
+  it("takes a style policy for the chemistry-adjusted objective only", async () => {
+    await withStore(async (run, store) => {
+      const adjusted = [
+        "--objective",
+        "chemistry-adjusted",
+        "--chemistry-styles",
+        "styles.json",
+        "--metadata",
+        "meta.json",
+      ];
+      const r = await run(
+        "optimize",
+        "--json",
+        "--count",
+        "1",
+        ...adjusted,
+        "--style-policy",
+        "optimize",
+        ...store,
+      );
+      expect(r.code, r.stderr).toBe(EXIT_OK);
+      const l = (
+        JSON.parse(r.stdout) as {
+          lineups: {
+            stylePolicy: string;
+            objectiveDescription: string;
+            styleSummary: { policy: string } | null;
+          }[];
+        }
+      ).lineups[0];
+      expect(l?.stylePolicy).toBe("optimize");
+      expect(l?.styleSummary?.policy).toBe("optimize");
+      expect(l?.objectiveDescription).toMatch(/best compatible chemistry style/);
+      const plain = await run("optimize", "--json", "--count", "1", ...adjusted, ...store);
+      expect(
+        (JSON.parse(plain.stdout) as { lineups: { stylePolicy: string }[] }).lineups[0]
+          ?.stylePolicy,
+      ).toBe("equipped");
+      for (const args of [
+        ["--style-policy", "optimize"],
+        [...adjusted, "--style-policy", "best"],
+      ])
+        expect((await run("optimize", ...args, ...store)).code, args.join(" ")).toBe(EXIT_USAGE);
+    });
+  });
+
   it("rejects bad options", async () => {
     await withStore(async (run, store) => {
       for (const args of [

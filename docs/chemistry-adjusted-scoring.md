@@ -1,6 +1,7 @@
-# Chemistry-adjusted optimization (experimental, Phase 4C)
+# Chemistry-adjusted optimization (experimental, Phases 4C and 4D)
 
-Status: **implemented as an optional, experimental objective.** Baseline scoring
+Status: **implemented as an optional, experimental objective**, with optional,
+hypothetical chemistry-style recommendations (Phase 4D, below). Baseline scoring
 and the `balanced` objective stay the defaults. The `quality`, `balanced` and
 `chemistry-first` objectives are unchanged: they never include chemistry-style
 boosts.
@@ -188,8 +189,99 @@ correcting it would mean inventing attributes or boosts.
 - **Mitigation:** complete the metadata, or compare against the `quality` and
   `balanced` objectives, which do not have this bias.
 
+## Chemistry-style recommendations (Phase 4D, experimental)
+
+Two style policies apply to the chemistry-adjusted objective only:
+
+- **`equipped`** (default): each card uses the style it actually has. This is
+  exactly the Phase 4C behaviour, and every Phase 4C result is read as this
+  policy.
+- **`optimize`** (experimental, hypothetical): each starter may use any
+  compatible style. This assumes **unrestricted access to every compatible
+  consumable**: no prices, no inventory and no cost of changing are modelled.
+  The owned-card snapshot is never changed; the result records the
+  recommended styles separately from the equipped ones.
+
+### Per card
+
+For card c, scored position p, chemistry level k and scoring mode m, let
+C(c) be the styles of the card's kind (outfield or goalkeeper) in the table.
+Each style σ ∈ C(c) is scored exactly as the equipped style is in Phase 4C,
+with σ in its place (one style at a time, never stacked):
+
+```
+S_m(c, p, k, σ) = clamp₀¹⁰⁰( S_m(c, p, 0) + Σ_a ω_m(p, a) · δ_a(σ, k) )
+δ_a(σ, k)       = min(99, d_a + b_a(σ, k)) − d_a
+```
+
+The ranking orders C(c) by S descending; within 1e-9 the **equipped style
+comes first**, then the lower style id. That makes the ranking deterministic
+and never suggests a change that gains nothing. The recommended style is the
+first of the ranking, and it is reported as a change only if it beats the
+equipped score by more than 1e-9. At chemistry 0 every style scores
+S_m(c, p, 0), so no change is ever recommended.
+
+A card gets **no recommendation** when its detailed attributes are missing,
+fail the consistency check, or are withheld (modified and Evolution cards). It
+then keeps its equipped style and its unadjusted score, as in Phase 4C.
+
+The report per style gives, for each boosted attribute, the base value, the
+table boost, the applied boost after the 99 cap, the weight and the points.
+The improvement is S(σ) − S(equipped).
+
+### Joint lineup and style optimization is exact
+
+Under `optimize` the solvers use
+
+```
+L(c, slot, k) = max over σ ∈ C(c) of S_m(c, pos(slot), k, σ)
+```
+
+in place of the equipped score, and are otherwise unchanged. This is exact,
+not a heuristic, for two reasons:
+
+1. A chemistry style changes only its own card's attributes, so only that
+   card's positional score depends on it.
+2. Chemistry styles do not affect chemistry: individual and team chemistry
+   depend on the lineup alone.
+
+So, for a fixed lineup X with individual chemistry k(c),
+
+```
+max over styles of (1/11) Σ_c S(c, slot(c), k(c), σ_c)
+  = (1/11) Σ_c max over σ_c of S(c, slot(c), k(c), σ_c)
+  = (1/11) Σ_c L(c, slot(c), k(c))
+```
+
+because the sum separates per card. Maximizing over lineups then gives the
+joint optimum. The Phase 4C proofs about the MIP level variables and the
+branch-and-bound bounds hold for any per-card, per-slot, per-level table that
+does not decrease with the level. L keeps that property because it is a
+maximum of non-decreasing functions. The bound per card is
+max over k of L(c, slot, k).
+
+The tests check this against exhaustive enumeration of both lineups and
+styles: every style of every starter, independently of the solver code. They
+also check that joint enumeration over three starters' styles equals the sum
+of the per-card maxima, and that the chemistry is unchanged.
+
+### Recalculation
+
+Edits, replacements, locked-player searches, saved squads and comparisons use
+the result's own policy, table and scoring mode. Recommendations are computed
+again whenever a player's slot or individual chemistry changes. Under
+`optimize`, a slot's breakdown is labelled "Recommended chemistry style
+(hypothetical: not on the card)".
+
+### Chemistry versus quality
+
+The web app's "Chemistry vs quality" comparison runs the chemistry-adjusted
+objective at minimum team chemistry 0, 26, 28, 30, 31, 32 and 33, under both
+policies. It reports infeasible minimums as such, and compares quality only
+within a policy.
+
 ## Not implemented
 
-- Recommending a different chemistry style. The equipped style is always used.
+- Prices, inventory, or the cost of applying a chemistry style.
 - An in-game check of the table.
 - Transfer suggestions.

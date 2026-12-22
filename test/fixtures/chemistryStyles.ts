@@ -106,3 +106,35 @@ export function syntheticStyleTable(): ChemistryStyleTable {
   if (!r.ok) throw new Error(`synthetic table rejected: ${r.problems.join("; ")}`);
   return r.table;
 }
+
+export const REACH = 951;
+export const WALL_TWIN = 904;
+
+/**
+ * The synthetic table plus a second goalkeeper style (so goalkeepers have a
+ * real choice) and an outfield style with exactly Wall Kit's boosts (so ties
+ * and the tie-break are exercised).
+ */
+export function richStyleTable(): ChemistryStyleTable {
+  const body = syntheticStylesBody() as {
+    data: { chemistry_styles: Record<string, unknown>[] };
+  };
+  const wall = body.data.chemistry_styles.find((s) => s["ea_id"] === WALL);
+  body.data.chemistry_styles.push(
+    { ...wall, ea_id: WALL_TWIN, name: "Wall Twin", slug: "wall-twin" },
+    {
+      ea_id: REACH,
+      name: "Reach Kit",
+      slug: "reach-kit",
+      type: "goalkeeper",
+      boosts: {
+        "1": { gk_reflexes: 1, gk_positioning: 1 },
+        "2": { gk_reflexes: 3, gk_positioning: 2 },
+        "3": { gk_reflexes: 5, gk_positioning: 2, gk_kicking: 1 },
+      },
+    },
+  );
+  const r = convertChemistryStyles(body, "2026-01-02T00:00:00.000Z");
+  if (!r.ok) throw new Error(`synthetic table rejected: ${r.problems.join("; ")}`);
+  return r.table;
+}

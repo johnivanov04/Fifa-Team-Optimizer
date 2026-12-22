@@ -10,12 +10,14 @@ import type { Formation } from "../src/chemistry/types.js";
 import { loadHighs, type HighsInstance } from "../src/optimizer/highs.js";
 import { optimizeLineups } from "../src/optimizer/optimize.js";
 import type { OptimizeRequest, OptimizerCard, SolverChoice } from "../src/optimizer/types.js";
+import type { ChemistryStyleTable } from "../src/scoring/chemistryStyles.js";
 import { request } from "./fixtures/optimizer.js";
 import { syntheticClub } from "./fixtures/syntheticClub.js";
 import { findStyle } from "../src/scoring/chemistryStyles.js";
 import {
   ALL_ROUND,
   GLOVE,
+  richStyleTable,
   STRIKER,
   syntheticStyleTable,
   WALL,
@@ -23,8 +25,11 @@ import {
 import { consistentDetailed } from "./fixtures/enhancedClub.js";
 
 /** Synthetic styles and unboosted detail on every card (10% without detail). */
-function styledClub(size: number, seed: number): OptimizerCard[] {
-  const table = syntheticStyleTable();
+function styledClub(
+  size: number,
+  seed: number,
+  table: ChemistryStyleTable = syntheticStyleTable(),
+): OptimizerCard[] {
   return syntheticClub(size, seed).map((c, i) => {
     const f = c.scoring.face;
     const detailed =
@@ -166,6 +171,38 @@ describe.runIf(ON)("optimizer benchmarks", () => {
               bench(name, cards, "balanced", solver, budget, {});
               bench(name, cards, "chemistry-adjusted", solver, budget, {
                 objective: { mode: "chemistry-adjusted" },
+              });
+            }
+          }
+        }
+      }
+    },
+    24 * 60 * 60 * 1000,
+  );
+
+  it(
+    "chemistry styles: equipped vs optimized, 100/500/1000 cards",
+    () => {
+      const table = richStyleTable();
+      const sizes = (process.env["BENCH_ADJ_SIZES"] ?? "100,500,1000").split(",").map(Number);
+      for (const size of sizes) {
+        for (const seed of [1, 2]) {
+          const cards = styledClub(size, size * 10 + seed, table);
+          for (const budget of scenarioBudgets) {
+            for (const solver of solvers) {
+              const name = `styled-${String(size)}-s${String(seed)}`;
+              const adjusted = { objective: { mode: "chemistry-adjusted" as const } };
+              bench(name, cards, "adjusted-equipped", solver, budget, adjusted);
+              bench(name, cards, "adjusted-optimize", solver, budget, {
+                ...adjusted,
+                stylePolicy: "optimize",
+                chemistryStyles: table,
+              });
+              bench(name, cards, "adjusted-optimize-min30", solver, budget, {
+                ...adjusted,
+                stylePolicy: "optimize",
+                chemistryStyles: table,
+                minChemistry: 30,
               });
             }
           }

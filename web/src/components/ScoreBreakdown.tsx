@@ -68,12 +68,19 @@ export function ScoreBreakdown({ b }: { b: ScoreBreakdownDto }) {
         </dd>
         {b.chemistry && (
           <>
-            <dt>Equipped chemistry style</dt>
+            <dt>
+              {b.chemistry.hypothetical === true
+                ? "Recommended chemistry style"
+                : "Equipped chemistry style"}
+            </dt>
             <dd>
               {b.chemistry.style.name ??
                 (b.chemistry.style.id === null
                   ? "none recorded"
                   : `#${String(b.chemistry.style.id)}`)}{" "}
+              {b.chemistry.hypothetical === true && (
+                <Badge tone="warn">hypothetical: not on the card</Badge>
+              )}{" "}
               <Badge tone="warn">provider data, not verified in-game</Badge>
             </dd>
             <dt>Individual chemistry</dt>

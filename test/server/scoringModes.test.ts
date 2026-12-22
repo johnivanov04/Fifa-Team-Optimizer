@@ -113,6 +113,7 @@ describe("scoring modes", () => {
       mode: "baseline",
       reference: null,
       chemistryStyles: null,
+      stylePolicy: null,
     });
     expect(baselineResult.lineups[0]?.original.scoringMode).toBe("baseline");
   }, 120_000);
@@ -255,7 +256,12 @@ describe("scoring modes", () => {
     expect(saved.body.lineup.scoringMode).toBe("enhanced-conservative");
     // The earlier baseline result is unchanged by later enhanced activity.
     const again = (await api<ResultRecordDto>(s.base, `/api/results/${baselineResult.id}`)).body;
-    expect(again.scoring).toEqual({ mode: "baseline", reference: null, chemistryStyles: null });
+    expect(again.scoring).toEqual({
+      mode: "baseline",
+      reference: null,
+      chemistryStyles: null,
+      stylePolicy: null,
+    });
     expect(again.lineups[0]?.original).toEqual(baselineResult.lineups[0]?.original);
     const list = (await api<ResultSummaryDto[]>(s.base, "/api/results")).body;
     expect(list.find((x) => x.id === baselineResult.id)?.scoringMode).toBe("baseline");

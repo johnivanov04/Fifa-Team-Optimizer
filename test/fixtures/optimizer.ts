@@ -5,6 +5,7 @@
  * pruning beyond hard constraints) and scores each with the Phase 4 scorer and
  * the Phase 3 chemistry engine. It shares no code with the solver.
  */
+import type { ChemistryStyle, ChemistryStyleTable } from "../../src/scoring/chemistryStyles.js";
 import { calculateChemistry } from "../../src/chemistry/engine.js";
 import { getFormation } from "../../src/chemistry/formations.js";
 import { FC27_RULESET } from "../../src/chemistry/rules.js";
@@ -123,6 +124,12 @@ export interface BruteOptions {
    * Phase 3 engine gives them (scorePlayer with chemistryLevel); wc must be 0.
    */
   adjusted?: "baseline" | "enhanced-conservative";
+  /**
+   * With `adjusted`: also try every style of this table on every starter (as
+   * an engine style override, independent of the recommendation code) and
+   * keep the best: the "optimize" style policy, by explicit enumeration.
+   */
+  optimizeStyles?: ChemistryStyleTable;
 }
 
 export interface BruteResult {
@@ -173,10 +180,19 @@ export function bruteForce(
           const c = chosen[k];
           const level = result.players.find((pl) => pl.slotId === slot.id)?.points ?? 0;
           if (!c) return;
-          const sc = scorePlayer(c.scoring, slot.position as ScoringPosition, BALANCED, {
-            chemistryLevel: level as 0 | 1 | 2 | 3,
-          });
-          total += adjustedModeScore(sc, mode) ?? NaN;
+          const at = (styleOverride?: ChemistryStyle) =>
+            adjustedModeScore(
+              scorePlayer(c.scoring, slot.position as ScoringPosition, BALANCED, {
+                chemistryLevel: level as 0 | 1 | 2 | 3,
+                ...(styleOverride ? { styleOverride } : {}),
+              }),
+              mode,
+            ) ?? NaN;
+          let v = at();
+          // A style of the wrong kind boosts nothing (scores the unadjusted value), so
+          // trying every style is the same maximum as trying the compatible ones.
+          for (const st of o.optimizeStyles?.styles ?? []) v = Math.max(v, at(st));
+          total += v;
         });
       }
       const mean = total / slots.length;

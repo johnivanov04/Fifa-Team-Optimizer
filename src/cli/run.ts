@@ -255,6 +255,10 @@ Optimize options:
                            Needs --metadata and --chemistry-styles.
   --chemistry-styles <f>   (optimize) Chemistry-style table for
                            chemistry-adjusted (see chemistry-styles).
+  --style-policy <p>       (chemistry-adjusted) equipped (default): each
+                           card's own style. optimize (EXPERIMENTAL): each
+                           card at its best compatible style, assuming every
+                           consumable is available; owned cards unchanged.
   --chemistry-weight <w>   Weight w in mean + w × chemistry / 33 (default 5).
   --min-chemistry <n>      Required squad chemistry, 0-33 (default 0).
   --count <n>              Lineups to return (default 5).
@@ -448,6 +452,7 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "time-limit",
     "explain",
     "solver",
+    "style-policy",
     "chemistry-styles",
   ],
   "import-plan": [
@@ -528,6 +533,7 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         "score-mode": { type: "string" },
         reference: { type: "string" },
         "chemistry-styles": { type: "string" },
+        "style-policy": { type: "string" },
         out: { type: "string" },
         "time-limit": { type: "string" },
         explain: { type: "boolean" },
@@ -1244,6 +1250,7 @@ interface OptimizeValues {
   readonly explain?: boolean | undefined;
   readonly solver?: string | undefined;
   readonly "chemistry-styles"?: string | undefined;
+  readonly "style-policy"?: string | undefined;
 }
 
 function itemIdArg(text: string, flag: string): number {
@@ -1306,6 +1313,11 @@ async function runOptimize(
     throw new UsageError("--objective chemistry-adjusted needs --chemistry-styles <file>.");
   if (!adjusted && stylesFile !== undefined)
     throw new UsageError("--chemistry-styles applies only to --objective chemistry-adjusted.");
+  const stylePolicy = v["style-policy"] ?? "equipped";
+  if (stylePolicy !== "equipped" && stylePolicy !== "optimize")
+    throw new UsageError('--style-policy must be "equipped" or "optimize".');
+  if (!adjusted && v["style-policy"] !== undefined)
+    throw new UsageError("--style-policy applies only to --objective chemistry-adjusted.");
   const loans = v.loans ?? "exclude";
   if (loans !== "exclude" && loans !== "active")
     throw new UsageError('--loans must be "exclude" or "active".');
@@ -1443,6 +1455,7 @@ async function runOptimize(
     ruleset: FC27_RULESET,
     limits: { timeMs: timeLimit * 1000 },
     solver,
+    ...(styles ? { chemistryStyles: styles, stylePolicy } : {}),
     ...(highs ? { highs } : {}),
     ...(io.signal ? { signal: io.signal } : {}),
     club: {

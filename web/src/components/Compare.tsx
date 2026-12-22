@@ -15,10 +15,13 @@ import { follow, toRequest } from "../lib/jobs.js";
 import { useStore } from "../store.js";
 import type { ClubCardDto, OptimizeRequestDto, ResultRecordDto } from "../types.js";
 import { CrossEvaluation } from "./CrossEvaluation.js";
+import { ChemistryFrontier } from "./ChemistryFrontier.js";
+import { frontierVariants } from "../lib/frontier.js";
+import { STYLE_POLICY_LABEL } from "../lib/format.js";
 import { LineupDiff } from "./LineupDiff.js";
 import { Badge, Banner, Panel, Segmented, Spinner } from "./ui.js";
 
-type Kind = "objectives" | "profiles" | "modes";
+type Kind = "objectives" | "profiles" | "modes" | "frontier";
 
 interface Run {
   readonly key: string;
@@ -44,6 +47,7 @@ export function candidatesOf(record: ResultRecordDto, prefix: string): Candidate
     scoringMode: record.scoring.mode,
     scoringReferenceId: record.scoring.reference?.id ?? null,
     chemistryStylesId: record.scoring.chemistryStyles?.id ?? null,
+    stylePolicy: record.scoring.stylePolicy ?? "equipped",
   };
   for (const l of record.lineups) {
     const tag = record.lineups.length > 1 ? ` #${String(l.rank)}` : "";
@@ -88,6 +92,12 @@ export function Compare({
       return objectiveVariants(status?.chemistryStyles != null, settings.chemistryWeight).map(
         (patch) => ({ key: patch.objective, label: OBJECTIVE_LABEL[patch.objective], patch }),
       );
+    if (kind === "frontier")
+      return frontierVariants().map((v) => ({
+        key: v.key,
+        label: `${STYLE_POLICY_LABEL[v.policy]} · min ${v.minChemistry === 0 ? "none" : String(v.minChemistry)}`,
+        patch: v.patch,
+      }));
     if (kind === "modes")
       return (meta?.scoringModes ?? []).map((m) => ({
         key: m.id,
@@ -201,6 +211,9 @@ export function Compare({
             { value: "objectives", label: "Objectives" },
             { value: "profiles", label: "Tactical profiles" },
             { value: "modes", label: "Scoring modes" },
+            ...(status?.chemistryStyles
+              ? [{ value: "frontier" as const, label: "Chemistry vs quality" }]
+              : []),
           ]}
         />
       }
@@ -210,7 +223,9 @@ export function Compare({
           ? `Runs balanced, maximum-quality and maximum-chemistry${status?.chemistryStyles ? " and experimental chemistry-adjusted" : ""} searches with your other settings (one lineup each).`
           : kind === "modes"
             ? "Runs one search per scoring mode with your other settings, then scores every recommended XI under every mode."
-            : "Runs one balanced search per tactical profile. Each profile scores players with its own weights."}{" "}
+            : kind === "frontier"
+              ? "Experimental: runs the chemistry-adjusted objective at minimum chemistry none, 26, 28, 30, 31, 32 and 33, with equipped and with optimized styles, using your other settings."
+              : "Runs one balanced search per tactical profile. Each profile scores players with its own weights."}{" "}
         Comparison runs are kept but do not replace your main result.
       </p>
       <div className="row">
@@ -237,7 +252,12 @@ export function Compare({
           {error}
         </Banner>
       )}
-      {runs.length > 0 && (
+      {shownKind === "frontier" && runs.length > 0 && (
+        <ChemistryFrontier
+          runs={runs.map((r) => ({ key: r.key, record: r.record, state: r.state }))}
+        />
+      )}
+      {shownKind !== "frontier" && runs.length > 0 && (
         <div className="table-wrap">
           <table className="table">
             <caption className="sr-only">Comparison runs</caption>

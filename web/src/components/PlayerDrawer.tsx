@@ -8,6 +8,7 @@ import { CLASSIFICATION_LABEL, fmt1, pct, TRADEABILITY_LABEL } from "../lib/form
 import { useStore } from "../store.js";
 import type { ClubCardDto, CodeDto, DeclaredClassification } from "../types.js";
 import { ScoreBreakdown } from "./ScoreBreakdown.js";
+import { PlayerStyleRecommendations } from "./ChemistryStyles.js";
 import { MetadataPanel } from "./MetadataPanel.js";
 import { displayName } from "./PlayerCard.js";
 import { Badge, Drawer } from "./ui.js";
@@ -230,6 +231,13 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
             Used only by the chemistry-adjusted objective. Boosts come from a provider table, not
             verified in-game; a card without checked detailed attributes gets none.
           </p>
+          {card.chemistryStyle.scorable ? (
+            <PlayerStyleRecommendations key={card.itemId} card={card} />
+          ) : (
+            <p className="muted small">
+              No style recommendations: they need checked, unmodified detailed attributes.
+            </p>
+          )}
         </>
       )}
 

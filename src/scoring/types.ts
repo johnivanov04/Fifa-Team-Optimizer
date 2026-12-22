@@ -219,6 +219,11 @@ export interface ChemistryAdjustment {
   readonly tableId: string | null;
   readonly styleId: number | null;
   readonly styleName: string | null;
+  /**
+   * True when `styleId` is not the card's equipped style: a recommendation
+   * scored as if applied (the card itself is never changed).
+   */
+  readonly hypothetical: boolean;
   /** Whether the boosts could be evaluated (false: no boost, see `reason`). */
   readonly applied: boolean;
   readonly reason: string;
@@ -227,7 +232,7 @@ export interface ChemistryAdjustment {
   readonly unscored: readonly DetailedAttribute[];
   readonly baselineDelta: number;
   readonly enrichedDelta: number;
-  /** Adjusted scores: the unadjusted score plus the delta (enriched clamped to 0-100). */
+  /** Adjusted scores: the unadjusted score plus the delta, clamped to 0-100. */
   readonly baselineScore: number | null;
   readonly enrichedScore: number | null;
 }
@@ -320,4 +325,6 @@ export interface PlayerScore {
   readonly explanation: ScoreExplanation;
   /** Present when a chemistry level was requested (chemistry-adjusted objective only). */
   readonly chemistryAdjustment?: ChemistryAdjustment;
+  /** `styleCandidates` scored at the same level, in the requested order. */
+  readonly styleAlternatives?: readonly ChemistryAdjustment[];
 }

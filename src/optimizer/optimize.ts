@@ -14,7 +14,12 @@ import type {
 } from "../chemistry/types.js";
 import { validateLineup } from "../chemistry/validate.js";
 import { adjustedModeScore, scorePlayer } from "../scoring/engine.js";
-import { CHEMISTRY_LEVELS } from "../scoring/chemistryStyles.js";
+import { CHEMISTRY_LEVELS, type ChemistryLevel } from "../scoring/chemistryStyles.js";
+import {
+  policyScore,
+  recommendStyles,
+  type StyleRecommendation,
+} from "../scoring/styleRecommendations.js";
 import { SCORING_POSITIONS, type ScoringPosition } from "../scoring/types.js";
 import {
   branchAndBound,
@@ -25,6 +30,7 @@ import {
   setChemistry,
 } from "./search.js";
 import { localSearch } from "./heuristic.js";
+import { slotStyleAdjustment, summarizeStyles } from "./styleSummary.js";
 import { solveWithHighs, type HighsInstance } from "./highs.js";
 import type {
   AlternativeComparison,
@@ -90,7 +96,9 @@ function objectiveWeight(req: OptimizeRequest): {
         wc: 0,
         w: 0,
         description:
-          "mean chemistry-adjusted positional score (EXPERIMENTAL: provider chemistry-style boosts at each player's chemistry, not verified in-game; no separate chemistry term)",
+          req.stylePolicy === "optimize"
+            ? "mean chemistry-adjusted positional score with each player's best compatible chemistry style (EXPERIMENTAL: hypothetical styles, assuming every compatible consumable is available; provider boosts at each player's chemistry, not verified in-game; no separate chemistry term)"
+            : "mean chemistry-adjusted positional score (EXPERIMENTAL: provider chemistry-style boosts at each player's chemistry, not verified in-game; no separate chemistry term)",
       };
     case "balanced": {
       const w = req.objective.chemistryWeight ?? DEFAULT_CHEMISTRY_WEIGHT;
@@ -180,6 +188,14 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
       );
     if (tables.size > 1)
       problems.push("The cards carry different chemistry-style tables; use one table.");
+    if (req.chemistryStyles && tables.size === 1 && !tables.has(req.chemistryStyles.id))
+      problems.push(
+        `The style table ${req.chemistryStyles.id} is not the one the cards carry (${[...tables].join(", ")}).`,
+      );
+    if (req.stylePolicy === "optimize" && !req.chemistryStyles)
+      problems.push("Optimizing chemistry styles needs the chemistry-style table.");
+  } else if ((req.stylePolicy ?? "equipped") !== "equipped") {
+    problems.push("Optimizing chemistry styles applies only to the chemistry-adjusted objective.");
   }
   if (req.formations.length === 0) problems.push("No formation selected.");
   const solverChoice = req.solver ?? "auto";
@@ -284,21 +300,52 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
   };
   const scoringMode = scoreSource === "rating" ? "baseline" : scoreSource;
   const levelCache = new Map<string, readonly number[] | null>();
-  /** Scores at chemistry 0-3 (chemistry-adjusted objective); [0] equals scoreFor. */
+  const policy = req.stylePolicy ?? "equipped";
+  const recCache = new Map<string, StyleRecommendation | null>();
+  /** Style recommendation for a card, position and chemistry (null without a table or score). */
+  const recommendationFor = (
+    card: OptimizerCard,
+    position: string,
+    level: ChemistryLevel,
+  ): StyleRecommendation | null => {
+    const table = req.chemistryStyles;
+    if (!table || scoreFor(card, position) === null || !SCORING.has(position)) return null;
+    const k = `${String(card.itemId)}|${position}|${String(level)}`;
+    const hit = recCache.get(k);
+    if (hit !== undefined) return hit;
+    const v = recommendStyles(
+      card.scoring,
+      position as ScoringPosition,
+      req.scoringProfile,
+      scoringMode,
+      level,
+      table,
+    );
+    recCache.set(k, v);
+    return v;
+  };
+  /**
+   * Scores at chemistry 0-3 (chemistry-adjusted objective); [0] equals scoreFor.
+   * "equipped": the card's own style (Phase 4C, unchanged). "optimize": the
+   * best compatible style at each level, which is exact because a style
+   * changes only its own card's score and never its chemistry.
+   */
   const levelsFor = (card: OptimizerCard, position: string): readonly number[] | null => {
     if (scoreFor(card, position) === null || !SCORING.has(position)) return null;
     const k = `${String(card.itemId)}|${position}`;
     const hit = levelCache.get(k);
     if (hit !== undefined) return hit;
-    const v = CHEMISTRY_LEVELS.map(
-      (level) =>
+    const v = CHEMISTRY_LEVELS.map((level) => {
+      const equipped = () =>
         adjustedModeScore(
           scorePlayer(card.scoring, position as ScoringPosition, req.scoringProfile, {
             chemistryLevel: level,
           }),
           scoringMode,
-        ) ?? NaN,
-    );
+        ) ?? NaN;
+      if (policy === "equipped") return equipped();
+      return policyScore(recommendationFor(card, position, level), "optimize") ?? equipped();
+    });
     levelCache.set(k, v);
     return v;
   };
@@ -660,6 +707,7 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
       pool,
       f.complete && everyFirstProven,
       adjusted ? levelsFor : null,
+      adjusted ? recommendationFor : null,
     ),
   );
   if (found.length < count && allComplete && found.length > 0) {
@@ -731,8 +779,12 @@ function buildLineup(
   pool: readonly OptimizerCard[],
   complete: boolean,
   levelsFor: ((c: OptimizerCard, pos: string) => readonly number[] | null) | null,
+  recommendationFor:
+    ((c: OptimizerCard, pos: string, level: ChemistryLevel) => StyleRecommendation | null) | null,
 ): RecommendedLineup {
   const { formation, manager, sol } = f;
+  const source = req.scoreSource ?? "baseline";
+  const scoringMode = source === "rating" ? "baseline" : source;
   const cards = sol.assignment.map((ci) => at(pool, ci));
   const lineup = toLineup(formation, cards);
   const options = { ruleset: req.ruleset, manager, affiliations: req.affiliations ?? [] };
@@ -828,18 +880,19 @@ function buildLineup(
       : "";
     let chemistryAdjustment: SlotChemistryAdjustment | null = null;
     if (levelsFor && SCORING.has(slot.position)) {
-      const a = scorePlayer(card.scoring, slot.position as ScoringPosition, req.scoringProfile, {
-        chemistryLevel: Math.min(3, Math.max(0, level)) as 0 | 1 | 2 | 3,
-      }).chemistryAdjustment;
-      const unadjusted = scoreFor(card, slot.position) ?? 0;
-      chemistryAdjustment = {
-        unadjusted,
-        delta: s - unadjusted,
-        styleId: a?.styleId ?? null,
-        styleName: a?.styleName ?? null,
-        applied: a?.applied ?? false,
-        reason: a?.reason ?? "No chemistry adjustment.",
-      };
+      const lv = Math.min(3, Math.max(0, level)) as ChemistryLevel;
+      chemistryAdjustment = slotStyleAdjustment({
+        card: card.scoring,
+        position: slot.position as ScoringPosition,
+        profile: req.scoringProfile,
+        mode: scoringMode,
+        level: lv,
+        policy: req.stylePolicy ?? "equipped",
+        score: s,
+        unadjusted: scoreFor(card, slot.position) ?? 0,
+        recommendation: recommendationFor?.(card, slot.position, lv) ?? null,
+        ...(req.chemistryStyles ? { table: req.chemistryStyles } : {}),
+      });
     }
     const why =
       (chemistryAdjustment
@@ -898,6 +951,14 @@ function buildLineup(
     chemistryStyleTableId: levelsFor
       ? (cards.find((c) => c.scoring.chemistryStyle)?.scoring.chemistryStyle?.tableId ?? null)
       : null,
+    ...(levelsFor
+      ? {
+          stylePolicy: req.stylePolicy ?? "equipped",
+          styleSummary: req.chemistryStyles
+            ? summarizeStyles(req.stylePolicy ?? "equipped", slots)
+            : null,
+        }
+      : {}),
     optimality: complete ? "optimal" : "feasible",
     chemistryProvisional: chem.provisional,
     chemistryAssumptions: chem.assumptions,

@@ -100,6 +100,12 @@ export function jobStateLabel(s: JobState): string {
   }
 }
 
+/** Chemistry-style policies (chemistry-adjusted objective). */
+export const STYLE_POLICY_LABEL: Record<"equipped" | "optimize", string> = {
+  equipped: "Equipped styles",
+  optimize: "Optimized styles (hypothetical)",
+};
+
 export const OBJECTIVE_LABEL = {
   balanced: "Balanced",
   quality: "Maximum quality",
