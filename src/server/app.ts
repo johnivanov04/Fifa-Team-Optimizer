@@ -295,6 +295,12 @@ export interface AppOptions {
   readonly now?: () => Date;
 }
 
+interface SnapshotName {
+  readonly name: string | null;
+  readonly shortName: string | null;
+  readonly rating: number;
+}
+
 export class App {
   readonly store: SnapshotStore;
   readonly state: AppState;
@@ -302,6 +308,8 @@ export class App {
   readonly #dataDir: string;
   readonly #now: () => Date;
   #catalog: Promise<MetadataCatalog> | null = null;
+  /** Verified names per snapshot (exact card version), for cards stored without one. */
+  readonly #snapshotNames = new Map<string, Promise<ReadonlyMap<number, SnapshotName>>>();
   #activeReference: Promise<ScoringReference> | null = null;
   #importing = false;
   readonly #clubCache = new Map<string, ClubView>();
@@ -376,15 +384,32 @@ export class App {
    * names, or else the local table, which is frozen (by content id) on first
    * use so results never move when the local file changes.
    */
-  async #chemistryStyles(id?: string | null): Promise<ChemistryStyleTable> {
+  async #chemistryStyles(
+    id?: string | null,
+    context: "result" | "inspection" = "result",
+  ): Promise<ChemistryStyleTable> {
     if (id) {
       const t = await this.state.getChemistryStyles(id);
-      if (!t)
+      if (t) return t;
+      if (context === "result")
+        // A result keeps its own frozen table; another table is never substituted.
         throw new HttpError(
           409,
           `The chemistry-style table ${id} this lineup was generated with is missing, so it cannot be re-evaluated.`,
         );
-      return t;
+      // Standalone inspection: the named table may simply not be frozen yet. The
+      // id is a content hash, so the validated local table with that id IS it.
+      const local = await this.#localStyles();
+      if ("table" in local && local.table.id === id) {
+        await this.state.saveChemistryStyles(local.table);
+        return local.table;
+      }
+      throw new HttpError(
+        409,
+        "table" in local
+          ? `The chemistry-style table ${id} is no longer the local table (now ${local.table.id}). Reopen the player to use the current table.`
+          : `The chemistry-style table ${id} is not available. ${local.problem}`,
+      );
     }
     const local = await this.#localStyles();
     if ("problem" in local) throw new HttpError(409, local.problem);
@@ -1312,7 +1337,9 @@ export class App {
     const req = parse(StylesRequestSchema, body);
     const base = this.#profile(req.profileId);
     const reference = await this.#reference(req.scoringMode);
-    const table = await this.#chemistryStyles(req.chemistryStylesId ?? null);
+    // Standalone inspection: the current validated table (a result's frozen
+    // table is used only by result endpoints).
+    const table = await this.#chemistryStyles(req.chemistryStylesId ?? null, "inspection");
     const club = await this.#clubView(req.snapshotId, base, req.scoringMode, reference, table);
     const card = club.scoringCards.get(req.itemId);
     const player = club.snapshot.players.find((p) => p.itemId === req.itemId);
@@ -1522,6 +1549,7 @@ export class App {
       }
       lineups.push({ rank: l.rank, original, edited, steps });
     }
+    const named = await this.#withNames(r.snapshotId, cards);
     const { snapshots } = await this.store.list();
     const own = snapshots.find((x) => x.id === r.snapshotId);
     const newer = snapshots.filter((x) => x.outcome === "succeeded" && x.id > r.snapshotId).at(-1);
@@ -1537,7 +1565,7 @@ export class App {
       scoring: await this.#scoringSummary(r),
       result: r.result,
       lineups,
-      cards,
+      cards: named,
       snapshot: {
         createdAt: own?.createdAt ?? null,
         complete: own ? isCompleteSnapshot(own) : false,
@@ -1767,7 +1795,65 @@ export class App {
   async squad(id: string): Promise<SavedSquadDto> {
     const s = await this.state.getSquad(id);
     if (!s) throw new HttpError(404, "Saved squad not found.");
-    return this.#withPresence(this.#normalizeSquad(s));
+    const squad = this.#normalizeSquad(s);
+    return this.#withPresence({
+      ...squad,
+      cards: await this.#withNames(squad.snapshotId, squad.cards),
+    });
+  }
+
+  /**
+   * Cards stored without a name (results and squads saved before metadata
+   * existed) get the verified name of the SAME owned item in the record's own
+   * snapshot, matched by exact card version through the local metadata. The
+   * stored record is not changed; when no verified name exists the card keeps
+   * its reference, and a rating mismatch (a different item) is never named.
+   */
+  async #withNames(
+    snapshotId: string,
+    cards: Readonly<Record<string, ClubCardDto>>,
+  ): Promise<Record<string, ClubCardDto>> {
+    const out: Record<string, ClubCardDto> = { ...cards };
+    // Older records may lack these fields entirely (shortName came later).
+    const hasName = (c: ClubCardDto) => (c.name ?? null) !== null || (c.shortName ?? null) !== null;
+    if (Object.values(cards).every(hasName)) return out;
+    let names: ReadonlyMap<number, SnapshotName>;
+    try {
+      names = await this.#namesFor(snapshotId);
+    } catch {
+      return out; // snapshot or metadata unavailable: keep the references
+    }
+    for (const [key, c] of Object.entries(cards)) {
+      if (hasName(c)) continue;
+      const n = names.get(c.itemId);
+      if (n?.rating === c.rating)
+        out[key] = { ...c, name: n.name, shortName: n.shortName, nameSource: "metadata" };
+    }
+    return out;
+  }
+
+  #namesFor(snapshotId: string): Promise<ReadonlyMap<number, SnapshotName>> {
+    let pending = this.#snapshotNames.get(snapshotId);
+    if (!pending) {
+      pending = (async () => {
+        const snapshot = await this.store.load(snapshotId);
+        this.#catalog ??= loadLocalCatalog(this.#dataDir);
+        const catalog = await this.#catalog;
+        const names = new Map<number, SnapshotName>();
+        for (const p of snapshot.players) {
+          const e = enrichPlayer(p, catalog);
+          const name = e.fields.name.status === "verified" ? e.fields.name.value : null;
+          const shortName =
+            e.fields.commonName.status === "verified" ? e.fields.commonName.value : null;
+          if (name !== null || shortName !== null)
+            names.set(p.itemId, { name, shortName, rating: p.rating });
+        }
+        return names;
+      })();
+      this.#snapshotNames.set(snapshotId, pending);
+      pending.catch(() => this.#snapshotNames.delete(snapshotId));
+    }
+    return pending;
   }
 
   async deleteSquad(id: string): Promise<void> {

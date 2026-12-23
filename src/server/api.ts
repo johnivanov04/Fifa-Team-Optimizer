@@ -257,6 +257,12 @@ export interface ClubCardDto {
   readonly name: string | null;
   /** Verified short or common name (shown on the pitch); null when unknown. */
   readonly shortName: string | null;
+  /**
+   * Set when the name was resolved later for a card stored without one (an
+   * older result or squad): the same owned item in the record's snapshot,
+   * matched by exact card version through the current local metadata.
+   */
+  readonly nameSource?: "metadata";
   readonly rating: number;
   readonly preferred: string;
   readonly alternates: readonly string[];

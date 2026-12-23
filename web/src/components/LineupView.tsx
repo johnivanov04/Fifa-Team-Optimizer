@@ -337,6 +337,9 @@ export function LineupView({
             onOpen={setSlotId}
             lockedSlots={lockedSlots}
           />
+        </div>
+        {/* Full width: the style table has many columns and stays readable here. */}
+        <div className="lineup-wide">
           <StyleSummaryPanel lineup={lineup} cards={source.cards} />
         </div>
         {slotId !== null && (

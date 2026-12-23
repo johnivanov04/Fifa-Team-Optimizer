@@ -155,7 +155,16 @@ export function PitchCard({
           {slot.edited && <span className="mini-edited" title="Edited by hand" />}
         </span>
       </span>
-      <span className="mini-name" title={card?.name ?? "Name not verified"}>
+      <span
+        className="mini-name"
+        title={
+          card?.name == null
+            ? "No verified name for this card version; shown by its reference"
+            : card.nameSource === "metadata"
+              ? `${card.name} (name from local metadata, matched by exact card version; the saved result is unchanged)`
+              : card.name
+        }
+      >
         {name}
       </span>
       <span className="mini-foot">

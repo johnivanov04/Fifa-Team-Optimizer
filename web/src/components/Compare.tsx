@@ -9,8 +9,14 @@
  */
 import { useMemo, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
-import { objectiveVariants, type CompareSide } from "../lib/compare.js";
-import { fmt1, fmt2, fmt3, OBJECTIVE_LABEL } from "../lib/format.js";
+import {
+  comparisonContext,
+  objectiveVariants,
+  patchComparison,
+  type CompareSide,
+  type ComparisonKind,
+} from "../lib/compare.js";
+import { dateTime, fmt1, fmt2, fmt3, OBJECTIVE_LABEL } from "../lib/format.js";
 import { follow, toRequest } from "../lib/jobs.js";
 import { useStore } from "../store.js";
 import type { ClubCardDto, OptimizeRequestDto, ResultRecordDto } from "../types.js";
@@ -21,7 +27,14 @@ import { STYLE_POLICY_LABEL } from "../lib/format.js";
 import { LineupDiff } from "./LineupDiff.js";
 import { Badge, Banner, Panel, Segmented, Spinner } from "./ui.js";
 
-type Kind = "objectives" | "profiles" | "modes" | "frontier";
+type Kind = ComparisonKind;
+
+const KIND_LABEL: Record<Kind, string> = {
+  objectives: "Objectives",
+  profiles: "Tactical profiles",
+  modes: "Scoring modes",
+  frontier: "Chemistry vs quality",
+};
 
 interface Run {
   readonly key: string;
@@ -29,6 +42,23 @@ interface Run {
   readonly state: "waiting" | "running" | "done" | "error";
   readonly record: ResultRecordDto | null;
   readonly error: string | null;
+}
+
+/**
+ * One comparison run. Each kind keeps its own (kind, inputs, scoring context,
+ * job and results), so a tab only ever shows the comparison of that kind.
+ */
+interface Comparison {
+  /** Unique per run: late updates from an earlier run are ignored. */
+  readonly id: number;
+  readonly kind: Kind;
+  readonly startedAt: string;
+  /** The fixed inputs and scoring context it ran with. */
+  readonly context: string;
+  readonly runs: readonly Run[];
+  readonly running: boolean;
+  readonly aKey: string;
+  readonly bKey: string;
 }
 
 export interface Candidate {
@@ -73,15 +103,28 @@ export function Compare({
 }) {
   const { settings, prefs, snapshotId, meta, refreshResults, status } = useStore();
   const [kind, setKind] = useState<Kind>("objectives");
-  const [ranKind, setRanKind] = useState<Kind | null>(null);
-  const [runs, setRuns] = useState<Run[]>([]);
-  const [running, setRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [aKey, setAKey] = useState("");
-  const [bKey, setBKey] = useState("");
+  const [byKind, setByKind] = useState<Partial<Record<Kind, Comparison>>>({});
+  /** The kind whose comparison is running (the server runs one job at a time). */
+  const [activeKind, setActiveKind] = useState<Kind | null>(null);
+  const [errors, setErrors] = useState<Partial<Record<Kind, string>>>({});
   const stop = useRef(false);
   const stopped = () => stop.current;
   const currentJob = useRef<string | null>(null);
+  const nextId = useRef(1);
+
+  const profileName =
+    meta?.profiles.find((p) => p.id === settings.profileId)?.name ?? settings.profileId;
+  const contextOf = (k: Kind) => comparisonContext(k, { ...settings, profileName });
+  const shown = byKind[kind] ?? null;
+  const runs = shown?.runs ?? [];
+  const running = shown?.running ?? false;
+  const error = errors[kind] ?? null;
+  const aKey = shown?.aKey ?? "";
+  const bKey = shown?.bKey ?? "";
+  const setPair = (key: "aKey" | "bKey", value: string) => {
+    if (!shown) return;
+    setByKind((all) => patchComparison(all, kind, shown.id, (c) => ({ ...c, [key]: value })));
+  };
 
   const variants = useMemo((): {
     key: string;
@@ -112,27 +155,48 @@ export function Compare({
   }, [kind, meta, status, settings.chemistryWeight]);
 
   const run = async () => {
-    if (!prefs) return;
+    if (!prefs || activeKind !== null) return;
+    // Everything below belongs to this run: its kind, variants and id.
+    const runKind = kind;
+    const runVariants = variants;
     const base = toRequest({ ...settings, count: 1 }, prefs, snapshotId, {
       purpose: "comparison",
     });
     if (typeof base === "string") {
-      setError(base);
+      setErrors((e) => ({ ...e, [runKind]: base }));
       return;
     }
-    setError(null);
+    setErrors((e) => ({ ...e, [runKind]: undefined }));
     stop.current = false;
-    setRunning(true);
-    setRanKind(kind);
-    const out: Run[] = variants.map((v) => ({
+    const id = nextId.current++;
+    const out: Run[] = runVariants.map((v) => ({
       key: v.key,
       label: v.label,
       state: "waiting",
       record: null,
       error: null,
     }));
-    setRuns([...out]);
-    for (const [i, v] of variants.entries()) {
+    const update = (patch: (c: Comparison) => Comparison) => {
+      setByKind((all) => patchComparison(all, runKind, id, patch));
+    };
+    const setRuns = (r: Run[]) => {
+      update((c) => ({ ...c, runs: r }));
+    };
+    setActiveKind(runKind);
+    setByKind((all) => ({
+      ...all,
+      [runKind]: {
+        id,
+        kind: runKind,
+        startedAt: new Date().toISOString(),
+        context: contextOf(runKind),
+        runs: [...out],
+        running: true,
+        aKey: "",
+        bKey: "",
+      },
+    }));
+    for (const [i, v] of runVariants.entries()) {
       if (stopped()) break;
       out[i] = { key: v.key, label: v.label, state: "running", record: null, error: null };
       setRuns([...out]);
@@ -164,13 +228,16 @@ export function Compare({
       setRuns([...out]);
     }
     currentJob.current = null;
-    setRunning(false);
     const done = out.filter((r) => r.record?.lineups[0]);
     const [first, second] = done;
-    if (first?.record && second?.record) {
-      setAKey(`${first.record.id}:1:o`);
-      setBKey(`${second.record.id}:1:o`);
-    }
+    update((c) => ({
+      ...c,
+      running: false,
+      ...(first?.record && second?.record
+        ? { aKey: `${first.record.id}:1:o`, bKey: `${second.record.id}:1:o` }
+        : {}),
+    }));
+    setActiveKind(null);
     void refreshResults();
   };
 
@@ -192,8 +259,9 @@ export function Compare({
   }, [record, runs]);
   const a = candidates.find((c) => c.key === aKey);
   const b = candidates.find((c) => c.key === bKey);
-  const shownKind: Kind = ranKind ?? kind;
+  const shownKind: Kind = kind;
   const ownScale = shownKind !== "objectives";
+  const settingsChanged = shown !== null && !running && shown.context !== contextOf(kind);
   const firstIds = new Set(
     runs.find((r) => r.record)?.record?.lineups[0]?.original.slots.map((s) => s.itemId) ?? [],
   );
@@ -205,7 +273,6 @@ export function Compare({
         <Segmented
           label="What to run"
           value={kind}
-          disabled={running}
           onChange={setKind}
           options={[
             { value: "objectives", label: "Objectives" },
@@ -228,8 +295,23 @@ export function Compare({
               : "Runs one balanced search per tactical profile. Each profile scores players with its own weights."}{" "}
         Comparison runs are kept but do not replace your main result.
       </p>
+      {shown && (
+        <p className="muted small" aria-label="Comparison inputs">
+          {running ? "Running" : "Ran"} {dateTime(shown.startedAt)} with {shown.context}.
+          {settingsChanged && " Your settings have changed since; run again to compare with them."}
+        </p>
+      )}
       <div className="row">
-        {running ? (
+        {activeKind !== null && activeKind !== kind ? (
+          <>
+            <button type="button" className="btn" disabled>
+              Run comparison ({variants.length} searches)
+            </button>
+            <span className="muted small" role="status">
+              The {KIND_LABEL[activeKind]} comparison is running; one search runs at a time.
+            </span>
+          </>
+        ) : running ? (
           <>
             <Spinner label="Comparing…" />
             <button type="button" className="btn btn-bad" onClick={cancel}>
@@ -365,7 +447,7 @@ export function Compare({
               <select
                 value={aKey}
                 onChange={(e) => {
-                  setAKey(e.target.value);
+                  setPair("aKey", e.target.value);
                 }}
               >
                 <option value="">Choose…</option>
@@ -381,7 +463,7 @@ export function Compare({
               <select
                 value={bKey}
                 onChange={(e) => {
-                  setBKey(e.target.value);
+                  setPair("bKey", e.target.value);
                 }}
               >
                 <option value="">Choose…</option>

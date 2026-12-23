@@ -5,7 +5,7 @@
  * players are always comparable.
  */
 import type { DisplayLineupDto, ObjectiveMode, ScoringMode, StylePolicy } from "../types.js";
-import { SCORING_MODE_LABEL } from "./format.js";
+import { OBJECTIVE_LABEL, SCORING_MODE_LABEL, STYLE_POLICY_LABEL } from "./format.js";
 
 export interface CompareSide {
   readonly label: string;
@@ -189,4 +189,57 @@ export function compareLineups(A: CompareSide, B: CompareSide): LineupComparison
     objectiveDelta,
     tradeoff,
   };
+}
+
+// ---------- comparison runs (one per kind) ----------
+
+export type ComparisonKind = "objectives" | "profiles" | "modes" | "frontier";
+
+/** The settings a comparison holds fixed (the varied one is left out). */
+export interface ComparisonInputs {
+  readonly formationIds: readonly string[];
+  readonly profileName: string;
+  readonly scoringMode: ScoringMode;
+  readonly objective: ObjectiveMode;
+  readonly stylePolicy: StylePolicy;
+  readonly minChemistry: number;
+  readonly includeActiveLoans: boolean;
+}
+
+/**
+ * A readable summary of a comparison's fixed inputs and scoring context. Each
+ * kind leaves out what it varies; it is stored with the comparison so its
+ * results are always shown with the settings they were run with.
+ */
+export function comparisonContext(kind: ComparisonKind, s: ComparisonInputs): string {
+  const parts: string[] = [s.formationIds.join(", ")];
+  if (kind !== "profiles") parts.push(s.profileName);
+  if (kind !== "modes" && kind !== "frontier") parts.push(SCORING_MODE_LABEL[s.scoringMode]);
+  if (kind === "frontier") parts.push(SCORING_MODE_LABEL[s.scoringMode]);
+  if (kind === "profiles" || kind === "modes") {
+    parts.push(OBJECTIVE_LABEL[s.objective]);
+    if (s.objective === "chemistry-adjusted") parts.push(STYLE_POLICY_LABEL[s.stylePolicy]);
+  }
+  if (kind !== "frontier")
+    parts.push(
+      s.minChemistry > 0 ? `min chemistry ${String(s.minChemistry)}` : "no minimum chemistry",
+    );
+  parts.push(s.includeActiveLoans ? "loans included" : "loans excluded");
+  return parts.join(" · ");
+}
+
+/**
+ * Applies `patch` to the comparison of `kind` only if it is still the run
+ * `id`. A late update from an earlier run, or from another kind, never
+ * touches the comparison shown now.
+ */
+export function patchComparison<C extends { readonly id: number }>(
+  all: Readonly<Partial<Record<ComparisonKind, C>>>,
+  kind: ComparisonKind,
+  id: number,
+  patch: (c: C) => C,
+): Partial<Record<ComparisonKind, C>> {
+  const c = all[kind];
+  if (c?.id !== id) return all;
+  return { ...all, [kind]: patch(c) };
 }

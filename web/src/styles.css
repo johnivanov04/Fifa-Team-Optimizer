@@ -244,6 +244,8 @@ a {
   border-radius: var(--radius);
   padding: 18px;
   display: grid;
+  /* A panel never grows past its column; wide tables scroll inside .table-wrap. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   align-content: start;
   min-width: 0;
@@ -266,6 +268,13 @@ a {
   display: flex;
   gap: 8px;
   align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+/* A long status badge in a panel header wraps instead of widening the page. */
+.panel-actions .badge {
+  white-space: normal;
 }
 .stats-row {
   display: grid;
@@ -1193,13 +1202,27 @@ textarea:focus-visible {
   text-align: center;
   margin: 6px 0 0;
 }
+/*
+ * Grid columns default to a content-sized minimum, so one wide table would
+ * widen the whole page. Columns here may shrink; wide tables scroll inside
+ * their own .table-wrap instead.
+ */
 .lineup-side {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   min-width: 0;
 }
+.lineup-wide {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.lineup-wide:empty {
+  display: none;
+}
 .summary {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 .summary-stats {
@@ -1535,10 +1558,12 @@ textarea:focus-visible {
 /* ---------- comparison ---------- */
 .pair {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 .diff {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
 }
 .diff-stats {
@@ -1772,7 +1797,7 @@ textarea:focus-visible {
 /* ---------- responsive ---------- */
 @media (max-width: 1180px) {
   .lineup {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .lineup-pitch {
     max-width: 620px;
@@ -1789,13 +1814,13 @@ textarea:focus-visible {
 }
 @media (max-width: 980px) {
   .opt-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .stats-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .grid-3 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .diff-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1803,7 +1828,7 @@ textarea:focus-visible {
 }
 @media (max-width: 760px) {
   .app {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .side {
     position: fixed;
@@ -1860,10 +1885,10 @@ textarea:focus-visible {
     font-size: 1.3rem;
   }
   .grid-2 {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .import-fields {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .card-grid {
     grid-template-columns: repeat(auto-fill, minmax(146px, 1fr));
@@ -1903,12 +1928,12 @@ textarea:focus-visible {
     height: 5px;
   }
   .hero {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .hero-xi-body,
   .diff-pitches,
   .preview-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .summary-stats {
     grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
