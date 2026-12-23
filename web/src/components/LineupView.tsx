@@ -3,7 +3,7 @@
  * panel: analysis, replacements with recalculated effects, apply (when
  * editing), and lock/exclude controls.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, errorText } from "../api.js";
 import {
   capitalize,
@@ -18,6 +18,7 @@ import {
 import { useStore } from "../store.js";
 import { ScoreBreakdown } from "./ScoreBreakdown.js";
 import { settingsConflicts } from "../lib/conflicts.js";
+import { attributeName } from "../lib/labels.js";
 import type {
   AlternativeDto,
   ClubCardDto,
@@ -103,12 +104,6 @@ export function QualityLabels({
           Provisional chemistry
         </Badge>
       )}
-      <Badge
-        tone="neutral"
-        title="Positional scores are this app's heuristic estimates, not in-game ratings."
-      >
-        Heuristic suitability
-      </Badge>
       {incomplete && (
         <Badge tone="warn" title="Not every card in the club was imported; a better XI may exist.">
           Incomplete inventory
@@ -128,18 +123,42 @@ function delta(now: number, before: number | undefined, digits: number): string 
   return `${signed(now - before, digits)} vs solver XI`;
 }
 
+/** A nation or league name from the cards' code mappings; the id when none is known. */
+function affiliationName(
+  cards: Readonly<Record<string, ClubCardDto>>,
+  kind: "nation" | "league",
+  id: number | null,
+): string {
+  if (id === null) return "any";
+  for (const c of Object.values(cards)) {
+    const a = c.metadata[kind];
+    if (a.id === id && a.name !== null) return a.name;
+  }
+  return `ID ${String(id)}`;
+}
+
+const SOLVER_NAME: Readonly<Record<string, string>> = {
+  highs: "HiGHS (MIP)",
+  "branch-and-bound": "Branch and bound",
+};
+
 export function LineupSummary({
   lineup,
   original,
   source,
+  technical,
 }: {
   lineup: DisplayLineupDto;
   original: DisplayLineupDto | null;
   source: LineupSource;
+  /** Extra rows for the collapsed technical details (references, ruleset…). */
+  technical?: ReactNode;
 }) {
   const r = source.result;
   const label = r && lineup.optimality === "feasible" ? resultLabel(r) : null;
   const base = original && lineup.origin === "edited" ? original : null;
+  // With the quality goal the objective is the average positional score: show it once.
+  const sameAsAverage = Math.abs(lineup.objective - lineup.meanPositionalScore) < 0.0005;
   return (
     <div className="summary">
       <div className="summary-stats">
@@ -165,67 +184,28 @@ export function LineupSummary({
             delta(lineup.meanPositionalScore, base?.meanPositionalScore, 2) ?? source.profileName
           }
         />
-        <Stat
-          label="Objective"
-          tone="gold"
-          value={fmt3(lineup.objective)}
-          hint={
-            delta(lineup.objective, base?.objective, 3) ??
-            OBJECTIVE_LABEL[source.settings.objective]
-          }
-        />
+        {!sameAsAverage && (
+          <Stat
+            label="Objective"
+            tone="gold"
+            value={fmt3(lineup.objective)}
+            hint={
+              delta(lineup.objective, base?.objective, 3) ??
+              OBJECTIVE_LABEL[source.settings.objective]
+            }
+          />
+        )}
       </div>
-      <dl className="kv kv-compact">
-        <dt>Status</dt>
-        <dd>
-          {lineup.optimality === "optimal"
-            ? "Proven optimal under the model"
-            : lineup.optimality === "edited"
-              ? "Edited by hand; not re-optimized, so no optimality is claimed"
-              : "Feasible, not proven optimal"}
-        </dd>
+      <p className="small summary-status">
+        {lineup.optimality === "optimal"
+          ? "Proven optimal under this app's scoring model"
+          : lineup.optimality === "edited"
+            ? "Edited by hand; not re-optimized, so no optimality is claimed"
+            : "A valid XI, not proven optimal"}
         {r && lineup.origin === "solver" && (
-          <>
-            <dt>Gap</dt>
-            <dd>
-              {r.gap === null
-                ? lineup.optimality === "optimal"
-                  ? "0 (proven)"
-                  : "Unknown"
-                : `≤ ${fmt3(r.gap)}`}
-            </dd>
-            <dt>Solver</dt>
-            <dd>
-              {r.solver === "highs"
-                ? "HiGHS (MIP)"
-                : r.solver === "branch-and-bound"
-                  ? "Branch and bound"
-                  : (r.solver ?? "—")}{" "}
-              · {seconds(r.runtimeMs)}
-            </dd>
-          </>
+          <span className="muted"> · searched in {seconds(r.runtimeMs)}</span>
         )}
-        <dt>Formation</dt>
-        <dd>
-          {lineup.formation.id}
-          {lineup.manager
-            ? ` · manager nation ${String(lineup.manager.nationId)}, league ${String(lineup.manager.leagueId)}`
-            : ""}
-        </dd>
-        <dt>Objective</dt>
-        <dd>{lineup.objectiveDescription}</dd>
-        {r && (
-          <>
-            <dt>Club data</dt>
-            <dd>
-              {r.club.observed}
-              {r.club.expectedTotal === null
-                ? " cards (total unknown)"
-                : ` of ${String(r.club.expectedTotal)} cards`}
-            </dd>
-          </>
-        )}
-      </dl>
+      </p>
       {label && <p className="muted small">{label.detail}</p>}
       {!lineup.valid && (
         <Banner tone="bad" title="This lineup breaks a rule">
@@ -239,6 +219,56 @@ export function LineupSummary({
             {n}
           </p>
         ))}
+      <details className="tech-details">
+        <summary>Technical details</summary>
+        <dl className="kv kv-compact">
+          {r && lineup.origin === "solver" && (
+            <>
+              <dt>Gap</dt>
+              <dd>
+                {r.gap === null
+                  ? lineup.optimality === "optimal"
+                    ? "0 (proven)"
+                    : "Unknown"
+                  : `≤ ${fmt3(r.gap)}`}
+              </dd>
+              <dt>Solver</dt>
+              <dd>
+                {(r.solver === null ? undefined : SOLVER_NAME[r.solver]) ?? r.solver ?? "—"} ·{" "}
+                {seconds(r.runtimeMs)}
+              </dd>
+            </>
+          )}
+          <dt>Formation</dt>
+          <dd>
+            {lineup.formation.id}
+            {lineup.manager
+              ? ` · manager: ${affiliationName(source.cards, "nation", lineup.manager.nationId)}, ${affiliationName(source.cards, "league", lineup.manager.leagueId)}`
+              : ""}
+          </dd>
+          <dt>Objective</dt>
+          <dd>
+            {fmt3(lineup.objective)}: {lineup.objectiveDescription}
+          </dd>
+          {r && (
+            <>
+              <dt>Club data</dt>
+              <dd>
+                {r.club.observed}
+                {r.club.expectedTotal === null
+                  ? " cards (total unknown)"
+                  : ` of ${String(r.club.expectedTotal)} cards`}
+              </dd>
+            </>
+          )}
+          {technical}
+        </dl>
+        <p className="muted small">
+          Positional scores are this app&apos;s estimates of how well a card suits a position, not
+          in-game ratings. &ldquo;Optimal&rdquo; means best under this model for these cards and
+          settings; it does not prove the XI performs best in actual matches.
+        </p>
+      </details>
     </div>
   );
 }
@@ -250,6 +280,7 @@ export function LineupView({
   title,
   editing = null,
   onRerun,
+  technical,
 }: {
   lineup: DisplayLineupDto;
   original?: DisplayLineupDto | null;
@@ -258,6 +289,8 @@ export function LineupView({
   editing?: EditingApi | null;
   /** Offered when the lineup no longer matches the current settings. */
   onRerun?: () => void;
+  /** Extra rows for the summary's collapsed technical details. */
+  technical?: ReactNode;
 }) {
   const { prefs, settings } = useStore();
   const [slotId, setSlotId] = useState<string | null>(null);
@@ -330,7 +363,12 @@ export function LineupView({
         </div>
         <div className="lineup-side">
           <QualityLabels lineup={lineup} source={source} outdated={conflicts.length > 0} />
-          <LineupSummary lineup={lineup} original={original} source={source} />
+          <LineupSummary
+            lineup={lineup}
+            original={original}
+            source={source}
+            technical={technical}
+          />
           <SlotTable
             lineup={lineup}
             cards={source.cards}
@@ -678,7 +716,7 @@ function PlayerTab({
         <tbody>
           {data.score.explanation.baselineTerms.map((t) => (
             <tr key={t.key}>
-              <td>{t.key}</td>
+              <td>{attributeName(t.key)}</td>
               <td className="num">{fmt1(t.value)}</td>
               <td className="num">{t.weight.toFixed(3)}</td>
               <td className="num">{fmt2(t.contribution)}</td>

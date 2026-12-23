@@ -37,6 +37,8 @@ export const DEFAULT_PREFERENCES: PreferencesDto = {
   positionLocks: [],
   classifications: {},
   budgets: DEFAULT_BUDGETS,
+  checklistHidden: false,
+  transferSettings: null,
 };
 
 const itemId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -62,6 +64,11 @@ export const PreferencesSchema = z.strictObject({
     .record(z.string().regex(/^\d{1,16}$/), ClassificationSchema)
     .refine((r) => Object.keys(r).length <= 5_000, "Too many classifications."),
   budgets: z.strictObject({ quick: budget, standard: budget, thorough: budget }),
+  // Interface-only preferences (Phase 6C-B). Optional so older preference files still load;
+  // they hold no club data, and the web app keeps them here rather than in browser storage.
+  checklistHidden: z.boolean().default(false),
+  /** The Transfers page's own settings, as the web app serialises them (validated there). */
+  transferSettings: z.string().max(8_000).nullable().default(null),
 });
 
 const SQUAD_ID = /^[0-9a-f]{16}$/;

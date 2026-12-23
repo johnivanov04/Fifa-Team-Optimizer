@@ -15,6 +15,7 @@ import {
 } from "react";
 import { api, errorText } from "./api.js";
 import { DEFAULT_SETTINGS, type OptimizerSettings } from "./lib/settings.js";
+import { pageFromHash, type Page } from "./lib/nav.js";
 import type {
   ClubDto,
   JobDto,
@@ -50,6 +51,8 @@ interface Store {
   readonly clubLoading: boolean;
   readonly refreshAll: () => Promise<void>;
   readonly updatePrefs: (fn: (p: PreferencesDto) => PreferencesDto) => Promise<void>;
+  /** Saves interface-only preferences (no club reload). */
+  readonly updateUiPrefs: (fn: (p: PreferencesDto) => PreferencesDto) => Promise<void>;
   readonly settings: OptimizerSettings;
   readonly setSettings: (fn: (s: OptimizerSettings) => OptimizerSettings) => void;
   readonly job: JobDto | null;
@@ -59,6 +62,15 @@ interface Store {
   readonly setRecord: (r: ResultRecordDto | null) => void;
   readonly results: readonly ResultSummaryDto[];
   readonly refreshResults: () => Promise<void>;
+  /** A saved transfer plan the Saved page asked the Transfers page to open. */
+  readonly pendingPlanId: string | null;
+  readonly setPendingPlanId: (id: string | null) => void;
+  /**
+   * The Transfers page's own settings (serialised), kept here for the whole
+   * visit and saved to the local preferences file; undefined until loaded.
+   */
+  readonly transferSettings: string | null | undefined;
+  readonly setTransferSettings: (s: string) => void;
   readonly notices: readonly Notice[];
   readonly notify: (tone: Notice["tone"], text: string) => void;
   readonly dismiss: (id: number) => void;
@@ -87,6 +99,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [record, setRecord] = useState<ResultRecordDto | null>(null);
   const [results, setResults] = useState<readonly ResultSummaryDto[]>([]);
   const [notices, setNotices] = useState<Notice[]>([]);
+  const [pendingPlanId, setPendingPlanId] = useState<string | null>(null);
+  const [transferSettings, setTransferSettings] = useState<string | null | undefined>(undefined);
   const noticeId = useRef(0);
   const clubRequest = useRef(0);
 
@@ -168,9 +182,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [prefs, loadClub, snapshotId, clubProfileId, scoringMode, status],
   );
 
+  const updateUiPrefs = useCallback(
+    async (fn: (p: PreferencesDto) => PreferencesDto) => {
+      const current = prefs ?? (await api.preferences());
+      setPrefs(await api.savePreferences(fn(current)));
+    },
+    [prefs],
+  );
+
   const setSettings = useCallback((fn: (s: OptimizerSettings) => OptimizerSettings) => {
     setSettingsState(fn);
   }, []);
+
+  // Transfers settings: loaded once with the preferences, then saved shortly after each
+  // change. They live here, not in the page, so leaving the page never loses a change.
+  const storedTransferSettings = prefs?.transferSettings;
+  useEffect(() => {
+    if (transferSettings === undefined && storedTransferSettings !== undefined)
+      setTransferSettings(storedTransferSettings);
+  }, [transferSettings, storedTransferSettings]);
+  useEffect(() => {
+    if (transferSettings === undefined || transferSettings === storedTransferSettings) return;
+    const timer = window.setTimeout(() => {
+      updateUiPrefs((p) => ({ ...p, transferSettings })).catch((err: unknown) => {
+        notify("bad", `Could not keep the Transfers settings: ${errorText(err)}`);
+      });
+    }, 400);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [transferSettings, storedTransferSettings, updateUiPrefs, notify]);
 
   const value = useMemo<Store>(
     () => ({
@@ -187,6 +228,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       clubLoading,
       refreshAll,
       updatePrefs,
+      updateUiPrefs,
       settings,
       setSettings,
       job,
@@ -195,6 +237,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setRecord,
       results,
       refreshResults,
+      pendingPlanId,
+      setPendingPlanId,
+      transferSettings,
+      setTransferSettings,
       notices,
       notify,
       dismiss,
@@ -211,12 +257,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       clubLoading,
       refreshAll,
       updatePrefs,
+      updateUiPrefs,
       settings,
       setSettings,
       job,
       record,
       results,
       refreshResults,
+      pendingPlanId,
+      transferSettings,
       notices,
       notify,
       dismiss,
@@ -225,19 +274,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
-/** Hash routing: #/overview, #/club, #/optimizer, #/transfers, #/squads. */
-export type Page = "overview" | "club" | "optimizer" | "transfers" | "squads";
-const PAGES: readonly Page[] = ["overview", "club", "optimizer", "transfers", "squads"];
+/** Hash routing: #/overview, #/club, #/optimizer, #/transfers, #/squads (plus aliases). */
+export type { Page } from "./lib/nav.js";
 
 export function useRoute(): [Page, (p: Page) => void] {
-  const read = (): Page => {
-    const h = window.location.hash.replace(/^#\/?/, "");
-    return (PAGES as readonly string[]).includes(h) ? (h as Page) : "overview";
-  };
-  const [page, setPage] = useState<Page>(read);
+  const [page, setPage] = useState<Page>(() => pageFromHash(window.location.hash));
   useEffect(() => {
     const on = () => {
-      setPage(read());
+      setPage(pageFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", on);
     return () => {

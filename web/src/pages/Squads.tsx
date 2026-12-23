@@ -1,7 +1,8 @@
 /**
- * Saved Squads: reopen, compare, export and delete locally saved XIs.
+ * Saved (route #/squads): saved squads (reopen, compare, export, delete) and
+ * saved hypothetical transfer plans (open on the Transfers page, delete).
  * Edited squads are always labelled as such and keep the solver lineup they
- * started from.
+ * started from. Transfer plans are hypothetical and never change the club.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorText } from "../api.js";
@@ -12,7 +13,8 @@ import { Badge, Banner, Empty, Panel, Spinner } from "../components/ui.js";
 import type { CompareSide } from "../lib/compare.js";
 import { dateTime, fmt2, fmt3, OBJECTIVE_LABEL, seconds } from "../lib/format.js";
 import { useStore, type Page } from "../store.js";
-import type { SavedSquadDto, SavedSquadSummaryDto } from "../types.js";
+import { coins } from "../lib/transfers.js";
+import type { SavedSquadDto, SavedSquadSummaryDto, SavedTransferPlanSummaryDto } from "../types.js";
 
 function sideOf(s: SavedSquadDto): CompareSide {
   return {
@@ -40,7 +42,8 @@ function OptimalityBadge({ s }: { s: Pick<SavedSquadSummaryDto, "optimality"> })
 }
 
 export function Squads({ go }: { go: (p: Page) => void }) {
-  const { notify, status } = useStore();
+  const { notify, status, setPendingPlanId } = useStore();
+  const [plans, setPlans] = useState<SavedTransferPlanSummaryDto[] | null>(null);
   const [list, setList] = useState<SavedSquadSummaryDto[] | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [open, setOpen] = useState<SavedSquadDto | null>(null);
@@ -54,6 +57,30 @@ export function Squads({ go }: { go: (p: Page) => void }) {
     });
   }, []);
   useEffect(load, [load, status]);
+  const loadPlans = useCallback(() => {
+    api.transferPlans().then(
+      (p) => {
+        setPlans([...p]);
+      },
+      (err: unknown) => {
+        setError(errorText(err));
+      },
+    );
+  }, []);
+  useEffect(loadPlans, [loadPlans, status]);
+
+  const removePlan = (p: SavedTransferPlanSummaryDto) => {
+    if (!window.confirm(`Delete the transfer plan “${p.name}”? This cannot be undone.`)) return;
+    api.deleteTransferPlan(p.id).then(
+      () => {
+        notify("info", `Deleted “${p.name}”.`);
+        loadPlans();
+      },
+      (err: unknown) => {
+        notify("bad", errorText(err));
+      },
+    );
+  };
 
   useEffect(() => {
     if (openId === null) {
@@ -115,18 +142,19 @@ export function Squads({ go }: { go: (p: Page) => void }) {
 
   return (
     <div className="page">
-      <h1 className="page-title">Saved Squads</h1>
+      <h1 className="page-title">Saved</h1>
       {error !== null && (
         <Banner tone="bad" title="Something went wrong">
           {error}
         </Banner>
       )}
+      <h2 className="section-title">Squads</h2>
       {list === null ? (
         <Spinner label="Loading squads…" />
       ) : list.length === 0 ? (
         <Panel>
           <Empty title="No saved squads">
-            <p className="muted">Generate an XI in the optimizer and save it to keep it here.</p>
+            <p className="muted">Build an XI in the Squad Builder and save it to keep it here.</p>
             <button
               type="button"
               className="btn btn-primary"
@@ -134,7 +162,7 @@ export function Squads({ go }: { go: (p: Page) => void }) {
                 go("optimizer");
               }}
             >
-              Open optimizer
+              Open Squad Builder
             </button>
           </Empty>
         </Panel>
@@ -193,6 +221,70 @@ export function Squads({ go }: { go: (p: Page) => void }) {
           {openId !== null && !open && <Spinner label="Opening…" />}
           {open && <SquadDetail squad={open} />}
         </>
+      )}
+
+      <h2 className="section-title">Transfer plans</h2>
+      {plans === null ? (
+        <Spinner label="Loading transfer plans…" />
+      ) : plans.length === 0 ? (
+        <Panel>
+          <Empty title="No saved transfer plans">
+            <p className="muted">
+              Find a purchase plan on the Transfers page and save it to keep it here. Plans are
+              hypothetical: nothing is bought, and your club is not changed.
+            </p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                go("transfers");
+              }}
+            >
+              Open Transfers
+            </button>
+          </Empty>
+        </Panel>
+      ) : (
+        <ul className="squad-list" aria-label="Saved transfer plans">
+          {plans.map((p) => (
+            <li key={p.id} className="squad">
+              <button
+                type="button"
+                className="squad-main"
+                onClick={() => {
+                  setPendingPlanId(p.id);
+                  go("transfers");
+                }}
+              >
+                <span className="squad-name">{p.name}</span>
+                <span className="squad-meta">
+                  {p.purchases} purchase{p.purchases === 1 ? "" : "s"} · {coins(p.coins)} of{" "}
+                  {coins(p.budget)} coins ·{" "}
+                  {p.objectiveChange === null
+                    ? "no change"
+                    : `${p.objectiveChange >= 0 ? "+" : ""}${fmt3(p.objectiveChange)} objective`}
+                </span>
+                <span className="squad-meta muted">
+                  {dateTime(p.savedAt)} · opens on the Transfers page
+                </span>
+              </button>
+              <div className="squad-actions">
+                <Badge tone="neutral">Hypothetical</Badge>
+                {p.synthetic && <Badge tone="warn">Demo data</Badge>}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  aria-label={`Delete transfer plan ${p.name}`}
+                  onClick={() => {
+                    removePlan(p);
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );

@@ -4,7 +4,7 @@
  */
 import { expect, test } from "@playwright/test";
 import { NAMED, NAMED_LEAGUE } from "./globalSetup.js";
-import { guard, importClub, SMALL_CLUB } from "./helpers.js";
+import { guard, importClub, SMALL_CLUB, expand } from "./helpers.js";
 
 test("finds players by name and shows metadata with its evidence status", async ({
   page,
@@ -27,7 +27,12 @@ test("finds players by name and shows metadata with its evidence status", async 
   // Accent- and case-insensitive name search, by full or short name.
   await search.fill("quillfeather");
   await expect(page.locator(".pcard")).toHaveCount(1);
-  await expect(page.locator(".pcard").first()).toContainText(NAMED[0].display);
+  // Cards show the short name; the full name stays the card's accessible name.
+  await expect(page.locator(".pcard").first()).toContainText(NAMED[0].common);
+  await expect(page.locator(".pcard").first()).toHaveAttribute(
+    "aria-label",
+    new RegExp(NAMED[0].display),
+  );
   await search.fill("MARROWVALE");
   await expect(page.locator(".pcard")).toHaveCount(1);
 
@@ -39,15 +44,20 @@ test("finds players by name and shows metadata with its evidence status", async 
   await page.locator(".pcard").first().click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("heading", { name: NAMED[0].display })).toBeVisible();
+  // Overview facts carry their evidence labels.
+  await expect(dialog.getByText(`${String(NAMED[0].heightCm)} cm`)).toBeVisible();
+  await expect(dialog.getByText(NAMED_LEAGUE).first()).toBeVisible();
+  await expect(dialog.getByText("Verified").first()).toBeVisible();
+  // No card-version record: detailed attributes and PlayStyles are unavailable, not guessed.
+  await expect(dialog.getByText("Unavailable").first()).toBeVisible();
+  // Unnamed role IDs are collapsed and never given a guessed name.
+  await expand(dialog, /not yet named/);
+  await expect(dialog.getByText(/Role \d+\+/).first()).toBeVisible();
+  // Source and name evidence sit in the technical and evidence details.
+  await expand(dialog, "Technical and evidence details");
   const meta = dialog.getByRole("region", { name: "Reference metadata" });
   await expect(meta.getByText("Source: e2e-synthetic")).toBeVisible();
   await expect(meta.getByText(NAMED[0].common, { exact: true })).toBeVisible();
-  await expect(meta.getByText(`${String(NAMED[0].heightCm)} cm`)).toBeVisible();
-  await expect(meta.getByText(NAMED_LEAGUE)).toBeVisible();
-  await expect(meta.getByText("Verified").first()).toBeVisible();
-  // No card-version record: detailed attributes and PlayStyles are unavailable, not guessed.
-  await expect(meta.getByText("Unavailable").first()).toBeVisible();
-  await expect(meta.getByText(/Role \d+\+/).first()).toBeVisible();
   // No images are shown anywhere in the drawer.
   await expect(dialog.locator("img")).toHaveCount(0);
   await page.keyboard.press("Escape");

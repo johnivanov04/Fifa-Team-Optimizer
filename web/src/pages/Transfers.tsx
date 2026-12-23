@@ -4,8 +4,9 @@
  * sold, and the owned club is never changed. Demonstration market data is
  * labelled as such everywhere it appears.
  */
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { api, errorText } from "../api.js";
+import { ManagerPicker } from "../components/ManagerPicker.js";
 import { Badge, Banner, Empty, Panel, Spinner, Stat } from "../components/ui.js";
 import {
   fmt2,
@@ -18,10 +19,17 @@ import {
   dateTime,
 } from "../lib/format.js";
 import { managerOf, TERMINAL } from "../lib/jobs.js";
+import { managerChoices } from "../lib/labels.js";
 import {
+  budgetProblem,
   coins,
-  DEFAULT_TRANSFER_SETTINGS,
+  lineupFrom,
   parseCoins,
+  planBlockedReason,
+  readTransferSettings,
+  SEARCH_TIMES,
+  writeTransferSettings,
+  type TransferLineup,
   PLATFORM_LABEL,
   PLATFORMS,
   playerRef,
@@ -107,7 +115,18 @@ function JobProgress({ job, onCancel }: { job: JobDto; onCancel: () => void }) {
 }
 
 export function Transfers() {
-  const { meta, prefs, club, snapshotId, settings: s, setSettings, notify } = useStore();
+  const {
+    meta,
+    prefs,
+    club,
+    snapshotId,
+    settings: squadSettings,
+    notify,
+    pendingPlanId,
+    setPendingPlanId,
+    transferSettings,
+    setTransferSettings,
+  } = useStore();
   const ids = {
     budget: useId(),
     max: useId(),
@@ -124,9 +143,14 @@ export function Transfers() {
     buffer: useId(),
     frontierTime: useId(),
     name: useId(),
+    blocked: useId(),
   };
-  const [t, setT] = useState<TransferSettings>(DEFAULT_TRANSFER_SETTINGS);
-  const [budgetText, setBudgetText] = useState(coins(DEFAULT_TRANSFER_SETTINGS.budget));
+  // Defaults until the saved settings arrive with the preferences.
+  const [initial] = useState(() => readTransferSettings(transferSettings ?? null));
+  const [settingsLoaded, setSettingsLoaded] = useState(transferSettings !== undefined);
+  const [t, setT] = useState<TransferSettings>(initial.transfer);
+  const [lineup, setLineup] = useState<TransferLineup>(initial.lineup);
+  const [budgetText, setBudgetText] = useState(coins(initial.transfer.budget));
   const [market, setMarket] = useState<MarketSummaryDto | null>(null);
   const [marketError, setMarketError] = useState<string | null>(null);
   const [job, setJob] = useState<JobDto | null>(null);
@@ -139,6 +163,26 @@ export function Transfers() {
   const [plans, setPlans] = useState<readonly SavedTransferPlanSummaryDto[]>([]);
   const [planName, setPlanName] = useState("");
   const [busy, setBusy] = useState(false);
+
+  // The page's own settings (never the Squad Builder's): the store keeps them for the visit
+  // and saves them to the local preferences file.
+  useEffect(() => {
+    if (settingsLoaded || transferSettings === undefined) return;
+    const saved = readTransferSettings(transferSettings);
+    setT(saved.transfer);
+    setLineup(saved.lineup);
+    setBudgetText(coins(saved.transfer.budget));
+    setSettingsLoaded(true);
+  }, [transferSettings, settingsLoaded]);
+  const serialised = writeTransferSettings(t, lineup);
+  useEffect(() => {
+    if (settingsLoaded && serialised !== transferSettings) setTransferSettings(serialised);
+  }, [serialised, transferSettings, settingsLoaded, setTransferSettings]);
+
+  const setL = <K extends keyof TransferLineup>(k: K, v: TransferLineup[K]) => {
+    setLineup((x) => ({ ...x, [k]: v }));
+  };
+  const choices = useMemo(() => managerChoices(club?.cards ?? []), [club]);
 
   const loadMarket = useCallback(() => {
     api
@@ -183,6 +227,14 @@ export function Transfers() {
   const running = job !== null && !TERMINAL.has(job.state);
   const frontierRunning = fjob !== null && !TERMINAL.has(fjob.state);
   const busyJob = running || frontierRunning;
+  const budgetError = budgetProblem(budgetText);
+  const blocked = planBlockedReason({
+    ready: settingsLoaded,
+    running,
+    frontierRunning,
+    marketAvailable: market?.available === true,
+    budgetValid: budgetError === null,
+  });
 
   const generateDemo = () => {
     setBusy(true);
@@ -200,14 +252,19 @@ export function Transfers() {
       });
   };
 
+  const useSquadBuilder = () => {
+    setLineup(lineupFrom(squadSettings));
+    notify("info", "Copied your Squad Builder settings (formation, goal, style and chemistry).");
+  };
+
   const run = () => {
     if (!prefs) return;
-    const manager = managerOf(s);
+    const manager = managerOf(lineup);
     if (manager === "invalid") {
       setError("Manager IDs must be whole numbers.");
       return;
     }
-    const req = transferRequest(s, t, prefs, snapshotId, manager);
+    const req = transferRequest(lineup, t, prefs, snapshotId, manager);
     if ("problem" in req) {
       setError(req.problem);
       return;
@@ -221,13 +278,13 @@ export function Transfers() {
 
   const runFrontier = () => {
     if (!prefs) return;
-    const manager = managerOf(s);
+    const manager = managerOf(lineup);
     if (manager === "invalid") {
       setFError("Manager IDs must be whole numbers.");
       return;
     }
     const req = transferRequest(
-      s,
+      lineup,
       { ...t, searchMs: frontierMs },
       prefs,
       snapshotId,
@@ -250,7 +307,7 @@ export function Transfers() {
     api
       .saveTransferPlan({ name: planName.trim() || "Transfer plan", jobId: view.jobId })
       .then(() => {
-        notify("info", "Plan saved (hypothetical: your club is unchanged).");
+        notify("info", "Plan saved (hypothetical: your club is unchanged). It is listed on Saved.");
         setPlanName("");
         loadPlans();
       })
@@ -259,7 +316,7 @@ export function Transfers() {
       });
   };
 
-  const openPlan = (id: string) => {
+  const openPlan = useCallback((id: string) => {
     api.transferPlan(id).then(
       (p) => {
         setJob(null);
@@ -270,7 +327,14 @@ export function Transfers() {
         setError(errorText(err));
       },
     );
-  };
+  }, []);
+
+  // A plan opened from the Saved page.
+  useEffect(() => {
+    if (pendingPlanId === null) return;
+    openPlan(pendingPlanId);
+    setPendingPlanId(null);
+  }, [pendingPlanId, openPlan, setPendingPlanId]);
 
   const removePlan = (id: string) => {
     api.deleteTransferPlan(id).then(loadPlans, loadPlans);
@@ -287,9 +351,57 @@ export function Transfers() {
     );
 
   const formations = (meta?.formations ?? []).filter(
-    (f) => s.allowUnverified || f.verification === "verified",
+    (f) => lineup.allowUnverified || f.verification === "verified",
   );
   const synthetic = market?.synthetic === true || view?.market.synthetic === true;
+  const adjusted = lineup.objective === "chemistry-adjusted";
+  const profileName =
+    meta?.profiles.find((p) => p.id === lineup.profileId)?.name ?? lineup.profileId;
+
+  const marketPanel = (
+    <Panel
+      title="Market data"
+      actions={
+        (market === null || !market.available || market.synthetic) && (
+          <button type="button" className="btn btn-sm" disabled={busy} onClick={generateDemo}>
+            {market?.available === true
+              ? "Regenerate demonstration market"
+              : "Generate demonstration market"}
+          </button>
+        )
+      }
+    >
+      {marketError && (
+        <Banner tone="bad" title="Market data unavailable">
+          {marketError}
+        </Banner>
+      )}
+      {market && !market.available && <p className="muted">{market.problem}</p>}
+      {market?.available && (
+        <ul className="plain-list small">
+          <li>
+            Source: {market.source}{" "}
+            {market.synthetic ? (
+              <Badge tone="warn">demonstration data</Badge>
+            ) : (
+              <Badge tone="neutral">quoted prices</Badge>
+            )}
+          </li>
+          <li>
+            {market.accepted} candidates on {PLATFORM_LABEL[market.platform]}
+            {market.staleAccepted > 0 &&
+              ` (${String(market.staleAccepted)} with prices older than ${String(market.maxPriceAgeHours)} h, flagged)`}
+            {market.generatedAt && ` · generated ${dateTime(market.generatedAt)}`}
+          </li>
+          <li className="muted">
+            Not used: {market.otherPlatform} priced for another platform, {market.excludedStale}{" "}
+            excluded as stale, {market.alreadyOwned} already owned, {market.rejected} rejected as
+            invalid.
+          </li>
+        </ul>
+      )}
+    </Panel>
+  );
 
   return (
     <div className="page">
@@ -310,30 +422,39 @@ export function Transfers() {
         </div>
       )}
 
-      <div className="opt-layout">
-        <Panel title="Settings" className="opt-config">
+      <div className={view || job ? "opt-layout has-result" : "opt-layout"}>
+        <Panel title="Settings" className="opt-config" id="transfer-settings">
+          {!settingsLoaded && <Spinner label="Loading your Transfers settings…" />}
           <form
+            hidden={!settingsLoaded}
+            noValidate
             onSubmit={(e) => {
               e.preventDefault();
-              run();
+              if (blocked === null) run();
             }}
           >
-            <fieldset className="fieldset">
-              <legend>Budget</legend>
-              <label className="field" htmlFor={ids.budget}>
-                <span>Coins available</span>
-                <input
-                  id={ids.budget}
-                  inputMode="numeric"
-                  value={budgetText}
-                  onChange={(e) => {
-                    setBudgetText(e.target.value);
-                    const n = parseCoins(e.target.value);
-                    if (n !== null) setT((x) => ({ ...x, budget: n }));
-                  }}
-                  aria-invalid={parseCoins(budgetText) === null}
-                />
-              </label>
+            <label className="field" htmlFor={ids.budget}>
+              <span>Coins available</span>
+              <input
+                id={ids.budget}
+                inputMode="numeric"
+                value={budgetText}
+                onChange={(e) => {
+                  setBudgetText(e.target.value);
+                  const n = parseCoins(e.target.value);
+                  if (n !== null) setT((x) => ({ ...x, budget: n }));
+                }}
+                aria-invalid={budgetError !== null}
+                aria-describedby={`${ids.budget}-msg`}
+              />
+              <span
+                id={`${ids.budget}-msg`}
+                className={budgetError === null ? "muted small" : "field-error"}
+              >
+                {budgetError ?? "Whole coins: 150000, 150,000, 150k or 1.5m."}
+              </span>
+            </label>
+            <div className="grid-2">
               <label className="field" htmlFor={ids.max}>
                 <span>Maximum purchases</span>
                 <select
@@ -346,6 +467,39 @@ export function Transfers() {
                   {Array.from({ length: 12 }, (_, i) => (
                     <option key={i} value={i}>
                       {i}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field" htmlFor={ids.minChem}>
+                <span>Minimum team chemistry</span>
+                <input
+                  id={ids.minChem}
+                  type="number"
+                  min={0}
+                  max={33}
+                  value={lineup.minChemistry}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    if (Number.isInteger(n) && n >= 0 && n <= 33) setL("minChemistry", n);
+                  }}
+                />
+              </label>
+              <label className="field" htmlFor={ids.platform}>
+                <span>Market platform</span>
+                <select
+                  id={ids.platform}
+                  value={t.platform}
+                  onChange={(e) => {
+                    setT((x) => ({
+                      ...x,
+                      platform: e.target.value as TransferSettings["platform"],
+                    }));
+                  }}
+                >
+                  {PLATFORMS.map((p) => (
+                    <option key={p} value={p}>
+                      {PLATFORM_LABEL[p]}
                     </option>
                   ))}
                 </select>
@@ -368,32 +522,138 @@ export function Transfers() {
                   ))}
                 </select>
               </label>
-              <p className="muted small">
-                With a buffer, the budget counts each quote plus the buffer (rounded up). Quoted
-                prices are shown unchanged.
-              </p>
-            </fieldset>
+            </div>
+            <p className="muted small">
+              A buffer budgets each quote plus that margin (rounded up), in case prices rise. Quoted
+              prices are shown unchanged.
+            </p>
 
-            <fieldset className="fieldset">
-              <legend>Market</legend>
-              <label className="field" htmlFor={ids.platform}>
-                <span>Market platform</span>
+            <p className="small settings-line" aria-label="Lineup settings">
+              {lineup.formationIds[0]} · {OBJECTIVE_LABEL[lineup.objective]} goal · {profileName}{" "}
+              style · {SCORING_MODE_LABEL[lineup.scoringMode]} scoring · minimum chemistry{" "}
+              {lineup.minChemistry}
+              {adjusted ? ` · ${STYLE_POLICY_LABEL[lineup.stylePolicy]}` : ""}
+            </p>
+            <button type="button" className="btn btn-sm" onClick={useSquadBuilder}>
+              Use my Squad Builder settings
+            </button>
+
+            <details className="advanced">
+              <summary>Lineup and search settings</summary>
+              <p className="muted small">
+                Transfers keeps its own settings, starting from the defaults. A Squad Builder search
+                never changes them.
+              </p>
+              <label className="field" htmlFor={ids.formation}>
+                <span>Formation</span>
                 <select
-                  id={ids.platform}
-                  value={t.platform}
+                  id={ids.formation}
+                  value={lineup.formationIds[0] ?? ""}
                   onChange={(e) => {
-                    setT((x) => ({
-                      ...x,
-                      platform: e.target.value as TransferSettings["platform"],
-                    }));
+                    setL("formationIds", [e.target.value]);
                   }}
                 >
-                  {PLATFORMS.map((p) => (
-                    <option key={p} value={p}>
-                      {PLATFORM_LABEL[p]}
+                  {formations.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.id}
                     </option>
                   ))}
                 </select>
+              </label>
+              <label className="field" htmlFor={ids.objective}>
+                <span>Goal</span>
+                <select
+                  id={ids.objective}
+                  value={lineup.objective}
+                  onChange={(e) => {
+                    setL("objective", e.target.value as TransferLineup["objective"]);
+                  }}
+                >
+                  {Object.entries(OBJECTIVE_LABEL).map(([k, label]) => (
+                    <option key={k} value={k}>
+                      {k === "chemistry-adjusted" ? `${label} (experimental)` : label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field" htmlFor={ids.profile}>
+                <span>Playing style</span>
+                <select
+                  id={ids.profile}
+                  value={lineup.profileId}
+                  onChange={(e) => {
+                    setL("profileId", e.target.value);
+                  }}
+                >
+                  {(meta?.profiles ?? []).map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field" htmlFor={ids.mode}>
+                <span>Scoring mode</span>
+                <select
+                  id={ids.mode}
+                  value={lineup.scoringMode}
+                  onChange={(e) => {
+                    setL("scoringMode", e.target.value as TransferLineup["scoringMode"]);
+                  }}
+                >
+                  {(meta?.scoringModes ?? []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                      {m.id === "baseline" ? " (default)" : " (experimental)"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {adjusted && (
+                <label className="field" htmlFor={ids.policy}>
+                  <span>Chemistry styles</span>
+                  <select
+                    id={ids.policy}
+                    value={lineup.stylePolicy}
+                    onChange={(e) => {
+                      setL("stylePolicy", e.target.value as TransferLineup["stylePolicy"]);
+                    }}
+                  >
+                    <option value="equipped">{STYLE_POLICY_LABEL.equipped}</option>
+                    <option value="optimize">{STYLE_POLICY_LABEL.optimize}</option>
+                  </select>
+                </label>
+              )}
+              <fieldset className="fieldset">
+                <legend>Manager (optional)</legend>
+                <div className="grid-2">
+                  <ManagerPicker
+                    label="Nation"
+                    value={lineup.managerNation}
+                    choices={choices.nations}
+                    onChange={(v) => {
+                      setL("managerNation", v);
+                    }}
+                  />
+                  <ManagerPicker
+                    label="League"
+                    value={lineup.managerLeague}
+                    choices={choices.leagues}
+                    onChange={(v) => {
+                      setL("managerLeague", v);
+                    }}
+                  />
+                </div>
+              </fieldset>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={lineup.includeActiveLoans}
+                  onChange={(e) => {
+                    setL("includeActiveLoans", e.target.checked);
+                  }}
+                />
+                Include active loan cards
               </label>
               <label className="field" htmlFor={ids.age}>
                 <span>Prices are stale after (hours)</span>
@@ -405,7 +665,8 @@ export function Transfers() {
                   value={t.maxPriceAgeHours}
                   onChange={(e) => {
                     const n = Number(e.target.value);
-                    if (n >= 1) setT((x) => ({ ...x, maxPriceAgeHours: n }));
+                    if (Number.isInteger(n) && n >= 1 && n <= 8760)
+                      setT((x) => ({ ...x, maxPriceAgeHours: n }));
                   }}
                 />
               </label>
@@ -422,110 +683,6 @@ export function Transfers() {
                   <option value="exclude">Exclude them</option>
                 </select>
               </label>
-            </fieldset>
-
-            <fieldset className="fieldset">
-              <legend>Lineup</legend>
-              <label className="field" htmlFor={ids.formation}>
-                <span>Formation</span>
-                <select
-                  id={ids.formation}
-                  value={s.formationIds[0] ?? ""}
-                  onChange={(e) => {
-                    setSettings((x) => ({ ...x, formationIds: [e.target.value] }));
-                  }}
-                >
-                  {formations.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field" htmlFor={ids.profile}>
-                <span>Tactical profile</span>
-                <select
-                  id={ids.profile}
-                  value={s.profileId}
-                  onChange={(e) => {
-                    setSettings((x) => ({ ...x, profileId: e.target.value }));
-                  }}
-                >
-                  {(meta?.profiles ?? []).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field" htmlFor={ids.mode}>
-                <span>Scoring mode</span>
-                <select
-                  id={ids.mode}
-                  value={s.scoringMode}
-                  onChange={(e) => {
-                    setSettings((x) => ({
-                      ...x,
-                      scoringMode: e.target.value as typeof s.scoringMode,
-                    }));
-                  }}
-                >
-                  {(meta?.scoringModes ?? []).map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field" htmlFor={ids.objective}>
-                <span>Objective</span>
-                <select
-                  id={ids.objective}
-                  value={s.objective}
-                  onChange={(e) => {
-                    setSettings((x) => ({ ...x, objective: e.target.value as typeof s.objective }));
-                  }}
-                >
-                  {Object.entries(OBJECTIVE_LABEL).map(([k, label]) => (
-                    <option key={k} value={k}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {s.objective === "chemistry-adjusted" && (
-                <label className="field" htmlFor={ids.policy}>
-                  <span>Chemistry styles</span>
-                  <select
-                    id={ids.policy}
-                    value={s.stylePolicy}
-                    onChange={(e) => {
-                      setSettings((x) => ({
-                        ...x,
-                        stylePolicy: e.target.value as typeof s.stylePolicy,
-                      }));
-                    }}
-                  >
-                    <option value="equipped">{STYLE_POLICY_LABEL.equipped}</option>
-                    <option value="optimize">{STYLE_POLICY_LABEL.optimize}</option>
-                  </select>
-                </label>
-              )}
-              <label className="field" htmlFor={ids.minChem}>
-                <span>Minimum team chemistry</span>
-                <input
-                  id={ids.minChem}
-                  type="number"
-                  min={0}
-                  max={33}
-                  value={s.minChemistry}
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    if (Number.isInteger(n) && n >= 0 && n <= 33)
-                      setSettings((x) => ({ ...x, minChemistry: n }));
-                  }}
-                />
-              </label>
               <label className="field" htmlFor={ids.search}>
                 <span>Search time (whole plan)</span>
                 <select
@@ -535,10 +692,11 @@ export function Transfers() {
                     setT((x) => ({ ...x, searchMs: Number(e.target.value) }));
                   }}
                 >
-                  <option value={10_000}>10 s</option>
-                  <option value={30_000}>30 s</option>
-                  <option value={60_000}>60 s</option>
-                  <option value={120_000}>120 s</option>
+                  {SEARCH_TIMES.map((ms) => (
+                    <option key={ms} value={ms}>
+                      {seconds(ms)}
+                    </option>
+                  ))}
                 </select>
               </label>
               <p className="muted small">
@@ -546,62 +704,29 @@ export function Transfers() {
                 {prefs?.excluded.length ?? 0}) apply to owned cards. Displaced players stay in your
                 club.
               </p>
-            </fieldset>
+            </details>
+
             <div className="row">
               <button
                 type="submit"
                 className="btn btn-primary btn-lg"
-                disabled={busyJob || market?.available !== true || parseCoins(budgetText) === null}
+                aria-disabled={blocked !== null}
+                disabled={busyJob}
+                {...(blocked !== null ? { "aria-describedby": ids.blocked } : {})}
               >
                 Find purchase plan
               </button>
             </div>
+            {blocked !== null && (
+              <p id={ids.blocked} className="muted small" role="status">
+                {blocked}
+              </p>
+            )}
           </form>
         </Panel>
 
         <div className="opt-results">
-          <Panel
-            title="Market data"
-            actions={
-              (market === null || !market.available || market.synthetic) && (
-                <button type="button" className="btn btn-sm" disabled={busy} onClick={generateDemo}>
-                  {market?.available === true
-                    ? "Regenerate demonstration market"
-                    : "Generate demonstration market"}
-                </button>
-              )
-            }
-          >
-            {marketError && (
-              <Banner tone="bad" title="Market data unavailable">
-                {marketError}
-              </Banner>
-            )}
-            {market && !market.available && <p className="muted">{market.problem}</p>}
-            {market?.available && (
-              <ul className="plain-list small">
-                <li>
-                  Source: {market.source}{" "}
-                  {market.synthetic ? (
-                    <Badge tone="warn">demonstration data</Badge>
-                  ) : (
-                    <Badge tone="neutral">quoted prices</Badge>
-                  )}
-                </li>
-                <li>
-                  {market.accepted} candidates on {PLATFORM_LABEL[market.platform]}
-                  {market.staleAccepted > 0 &&
-                    ` (${String(market.staleAccepted)} with prices older than ${String(market.maxPriceAgeHours)} h, flagged)`}
-                  {market.generatedAt && ` · generated ${dateTime(market.generatedAt)}`}
-                </li>
-                <li className="muted">
-                  Not used: {market.otherPlatform} priced for another platform,{" "}
-                  {market.excludedStale} excluded as stale, {market.alreadyOwned} already owned,{" "}
-                  {market.rejected} rejected as invalid.
-                </li>
-              </ul>
-            )}
-          </Panel>
+          {!view && marketPanel}
 
           {error && (
             <Banner tone="bad" title="No plan">
@@ -619,54 +744,6 @@ export function Transfers() {
             </Panel>
           )}
           {view && <PlanView view={view} />}
-
-          {market?.available === true && (
-            <Panel title="Budget frontier">
-              <p className="muted small">
-                Plans at 0 to 1,000,000 coins (and your budget) with the settings on the left: a
-                separate, longer search. Each budget also considers the previous budget&apos;s plan,
-                so a larger budget never recommends a worse XI.
-              </p>
-              <div className="row">
-                <label className="field" htmlFor={ids.frontierTime}>
-                  <span>Frontier search time (all budgets)</span>
-                  <select
-                    id={ids.frontierTime}
-                    value={frontierMs}
-                    onChange={(e) => {
-                      setFrontierMs(Number(e.target.value));
-                    }}
-                  >
-                    <option value={60_000}>1 min</option>
-                    <option value={180_000}>3 min</option>
-                    <option value={300_000}>5 min</option>
-                  </select>
-                </label>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={busyJob || parseCoins(budgetText) === null}
-                  onClick={runFrontier}
-                >
-                  Compute budget frontier
-                </button>
-              </div>
-              {fError && (
-                <Banner tone="bad" title="No frontier">
-                  {fError}
-                </Banner>
-              )}
-              {frontierRunning && (
-                <JobProgress
-                  job={fjob}
-                  onCancel={() => {
-                    void api.cancel(fjob.id).then(setFjob);
-                  }}
-                />
-              )}
-              {fview && <FrontierView view={fview} />}
-            </Panel>
-          )}
 
           {view && (
             <Panel title="Save this plan">
@@ -687,12 +764,73 @@ export function Transfers() {
                 </button>
               </div>
               <p className="muted small">
-                A saved plan is hypothetical: it is kept apart from your club and squads.
+                A saved plan is hypothetical: it is kept apart from your club and squads, and is
+                listed on the Saved page.
               </p>
             </Panel>
           )}
 
-          <Panel title="Saved transfer plans">
+          {market?.available === true && (
+            <Panel title="Budget alternatives">
+              <p className="muted small">
+                The best plan at budgets from 0 to 1,000,000 coins (and yours), with the same
+                settings: a separate, longer search. Each budget also considers the previous
+                budget&apos;s plan, so a larger budget never recommends a worse XI.
+              </p>
+              <div className="row">
+                <label className="field" htmlFor={ids.frontierTime}>
+                  <span>Search time (all budgets)</span>
+                  <select
+                    id={ids.frontierTime}
+                    value={frontierMs}
+                    onChange={(e) => {
+                      setFrontierMs(Number(e.target.value));
+                    }}
+                  >
+                    <option value={60_000}>1 min</option>
+                    <option value={180_000}>3 min</option>
+                    <option value={300_000}>5 min</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busyJob || budgetError !== null}
+                  onClick={runFrontier}
+                >
+                  Compute budget frontier
+                </button>
+              </div>
+              {(busyJob || budgetError !== null) && !frontierRunning && (
+                <p className="muted small">
+                  {budgetError !== null
+                    ? "Fix the budget first."
+                    : "Available when the current search finishes."}
+                </p>
+              )}
+              {fError && (
+                <Banner tone="bad" title="No frontier">
+                  {fError}
+                </Banner>
+              )}
+              {frontierRunning && (
+                <JobProgress
+                  job={fjob}
+                  onCancel={() => {
+                    void api.cancel(fjob.id).then(setFjob);
+                  }}
+                />
+              )}
+              {fview && <FrontierView view={fview} />}
+            </Panel>
+          )}
+
+          {view && marketPanel}
+
+          <details className="panel panel-details">
+            <summary>
+              <h2 className="panel-title">Saved transfer plans ({plans.length})</h2>
+            </summary>
             {plans.length === 0 ? (
               <p className="muted small">None yet.</p>
             ) : (
@@ -728,7 +866,7 @@ export function Transfers() {
                 ))}
               </ul>
             )}
-          </Panel>
+          </details>
         </div>
       </div>
     </div>
@@ -794,6 +932,18 @@ function StageTable({ plan }: { plan: TransferRun["plan"] }) {
   );
 }
 
+/** A collapsible secondary section, styled as a panel. */
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <details className="panel panel-details">
+      <summary>
+        <h2 className="panel-title">{title}</h2>
+      </summary>
+      {children}
+    </details>
+  );
+}
+
 function PlanView({ view }: { view: PlanViewDto }) {
   const p = view.run.plan;
   const tone = p.status === "optimal" ? "green" : p.status === "feasible" ? "warn" : "bad";
@@ -801,47 +951,42 @@ function PlanView({ view }: { view: PlanViewDto }) {
   const settings = view.settings;
   const buffered = p.budget.priceBuffer > 0;
   const styled = p.purchases.some((b) => b.style.basis !== "not-used");
+  const hypothetical = view.scoring.stylePolicy === "optimize";
+  const movedTo = new Map(p.moved.map((m) => [m.itemId, m.to]));
+  /** Who the purchase takes the place of: the slot's previous player (who may move instead). */
+  const replaces = (slotId: string) => {
+    const before = p.slots.find((x) => x.slotId === slotId)?.before;
+    if (!before) return { name: "—", note: "" };
+    const to = movedTo.get(before.itemId);
+    return {
+      name: ref(before.itemId).name,
+      note: to === undefined ? "leaves the XI (stays in your club)" : `moves to ${to}`,
+    };
+  };
   return (
     <>
       <Panel
         title="Purchase plan"
         actions={<Badge tone={tone}>{STATUS_TEXT[p.status] ?? p.status}</Badge>}
       >
-        <p className="muted small">
-          {settings.formationId} · {view.profile.name} · {SCORING_MODE_LABEL[view.scoring.mode]} ·{" "}
-          {OBJECTIVE_LABEL[settings.objective]}
-          {view.scoring.stylePolicy && ` · ${STYLE_POLICY_LABEL[view.scoring.stylePolicy]}`} ·
-          minimum chemistry {settings.minChemistry} · at most {settings.maxPurchases} purchase(s)
-          {buffered && ` · ${String(Math.round(p.budget.priceBuffer * 100))}% price buffer`}
-        </p>
-        {p.proposed && (
-          <p className="small" aria-label="Proof status">
-            {PROOF_OBJECTIVE_TEXT[p.proof.objective]}; spend:{" "}
-            {PROOF_CHEAPEST_TEXT[p.proof.cheapest]}.
-            {p.source !== "search" &&
-              ` The recommended XI is the ${p.source}: the search found nothing better in time.`}
-            {p.cancelled && " The search was cancelled; this is the best validated plan found."}
-          </p>
-        )}
-        {view.scoring.stylePolicy === "optimize" && (
-          <Banner tone="warn" title="Hypothetical chemistry styles">
-            Scores assume every player, including each purchase, uses their best compatible
-            chemistry style. That assumes the consumables are available: their cost is not in the
-            budget or in any price shown.
+        {hypothetical && (
+          <Banner tone="warn" title="Assumes chemistry styles you may not own">
+            Every player, including each purchase, is scored with their best compatible chemistry
+            style. Consumable costs are not in the budget or in any price shown.
+            <details className="tech-details">
+              <summary>More about this assumption</summary>
+              <p className="small">
+                The optimized-styles policy treats every compatible chemistry style as available.
+                The plan lists the style each purchase is scored with; your cards and the quotes are
+                unchanged. Choose “Use equipped styles” to score purchases without assumed styles.
+              </p>
+            </details>
           </Banner>
         )}
         {p.problems.length > 0 && (
           <Banner tone="bad" title="Problems">
             {p.problems.join(" ")}
           </Banner>
-        )}
-        {(p.warnings.length > 0 || p.originalNote) && (
-          <ul className="plain-list small">
-            {p.originalNote && <li>{p.originalNote}</li>}
-            {p.warnings.map((w) => (
-              <li key={w}>{w}</li>
-            ))}
-          </ul>
         )}
         {p.proposed && (
           <div className="stats-row transfer-stats" aria-label="Plan summary">
@@ -856,9 +1001,9 @@ function PlanView({ view }: { view: PlanViewDto }) {
               hint={`of ${coins(p.budget.coins)}${buffered ? " after buffer" : ""}`}
             />
             <Stat
-              label="Objective"
+              label="Team improvement"
               value={p.change.objective === null ? "—" : signed(p.change.objective, 3)}
-              hint={`${fmt3(p.original?.objective ?? NaN)} → ${fmt3(p.proposed.objective)}`}
+              hint={`objective ${fmt3(p.original?.objective ?? NaN)} → ${fmt3(p.proposed.objective)}`}
               tone="gold"
             />
             <Stat
@@ -866,11 +1011,6 @@ function PlanView({ view }: { view: PlanViewDto }) {
               value={`${String(p.original?.chemistry ?? "—")} → ${String(p.proposed.chemistry)}`}
               hint="of 33"
               tone="blue"
-            />
-            <Stat
-              label="Average gain"
-              value={p.change.averagePer10k === null ? "—" : signed(p.change.averagePer10k, 4)}
-              hint="per 10,000 coins spent"
             />
           </div>
         )}
@@ -887,7 +1027,8 @@ function PlanView({ view }: { view: PlanViewDto }) {
               <thead>
                 <tr>
                   <th scope="col">Slot</th>
-                  <th scope="col">Player</th>
+                  <th scope="col">Buy</th>
+                  <th scope="col">Replaces</th>
                   <th scope="col" className="num">
                     Price
                   </th>
@@ -910,12 +1051,17 @@ function PlanView({ view }: { view: PlanViewDto }) {
                 {p.purchases.map((b) => {
                   const r = ref(b.key);
                   const c = r.purchase;
+                  const out = replaces(b.slotId);
                   return (
                     <tr key={b.key}>
                       <th scope="row">{b.slotId}</th>
                       <td>
                         {r.name} <span className="muted small">{r.detail}</span>{" "}
                         {c?.classification.basis === "synthetic" && <Badge tone="warn">demo</Badge>}
+                      </td>
+                      <td>
+                        {out.name}
+                        {out.note !== "" && <span className="muted small"> ({out.note})</span>}
                       </td>
                       <td className="num">{coins(b.price)}</td>
                       {buffered && <td className="num">{coins(b.budgeted)}</td>}
@@ -941,6 +1087,15 @@ function PlanView({ view }: { view: PlanViewDto }) {
           </div>
         )}
         {p.proposed && (
+          <p className="small" aria-label="Proof status">
+            {PROOF_OBJECTIVE_TEXT[p.proof.objective]}; spend:{" "}
+            {PROOF_CHEAPEST_TEXT[p.proof.cheapest]}.
+            {p.source !== "search" &&
+              ` The recommended XI is the ${p.source}: the search found nothing better in time.`}
+            {p.cancelled && " The search was cancelled; this is the best validated plan found."}
+          </p>
+        )}
+        {p.proposed && (
           <div className="table-wrap">
             <table className="table table-compact">
               <caption>Current XI → upgraded XI</caption>
@@ -958,12 +1113,17 @@ function PlanView({ view }: { view: PlanViewDto }) {
                 {p.slots.map((sl) => {
                   const same = sl.before?.itemId === sl.after.itemId;
                   const after = ref(sl.after.itemId);
+                  const movedHere = !sl.after.purchased && !same && movedTo.has(sl.after.itemId);
                   return (
                     <tr key={sl.slotId} className={same ? "" : "row-changed"}>
                       <th scope="row">{sl.slotId}</th>
                       <td>{sl.before ? ref(sl.before.itemId).name : "—"}</td>
                       <td>
                         {after.name} {sl.after.purchased && <Badge tone="gold">buy</Badge>}
+                        {movedHere && <Badge tone="blue">moved</Badge>}
+                        {!same && p.promoted.includes(sl.after.itemId) && (
+                          <Badge tone="neutral">from bench</Badge>
+                        )}
                       </td>
                       <td className="num">
                         {same ? "—" : sl.scoreChange === null ? "—" : signed(sl.scoreChange)}
@@ -979,7 +1139,7 @@ function PlanView({ view }: { view: PlanViewDto }) {
           <ul className="plain-list small">
             {p.displaced.length > 0 && (
               <li>
-                Displaced (they stay in your club; nothing is sold):{" "}
+                Leave the XI (they stay in your club; nothing is sold):{" "}
                 {p.displaced.map((id) => ref(id).name).join(", ")}
               </li>
             )}
@@ -988,16 +1148,15 @@ function PlanView({ view }: { view: PlanViewDto }) {
             )}
             {p.moved.map((m) => (
               <li key={m.itemId}>
-                Moved: {ref(m.itemId).name} {m.from} → {m.to}
+                Changes position: {ref(m.itemId).name} {m.from} → {m.to}
               </li>
             ))}
           </ul>
         )}
-        <StageTable plan={p} />
       </Panel>
 
       {p.proposed && (
-        <Panel title="Price sensitivity">
+        <Section title="Price sensitivity">
           <div className="table-wrap">
             <table className="table table-compact">
               <caption>If every suggested purchase costs more than quoted</caption>
@@ -1027,11 +1186,15 @@ function PlanView({ view }: { view: PlanViewDto }) {
               </tbody>
             </table>
           </div>
-        </Panel>
+        </Section>
       )}
 
-      <Panel title="Uncertainty and assumptions">
+      <Section title="Assumptions and data quality">
         <ul className="plain-list small">
+          {p.originalNote && <li>{p.originalNote}</li>}
+          {p.warnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
           {view.notes.map((n) => (
             <li key={n}>{n}</li>
           ))}
@@ -1045,7 +1208,20 @@ function PlanView({ view }: { view: PlanViewDto }) {
                   .join(", ")}`}
           </li>
         </ul>
-      </Panel>
+      </Section>
+
+      <Section title="Search details">
+        <p className="muted small">
+          {settings.formationId} · {view.profile.name} · {SCORING_MODE_LABEL[view.scoring.mode]} ·{" "}
+          {OBJECTIVE_LABEL[settings.objective]}
+          {view.scoring.stylePolicy && ` · ${STYLE_POLICY_LABEL[view.scoring.stylePolicy]}`} ·
+          minimum chemistry {settings.minChemistry} · at most {settings.maxPurchases} purchase(s)
+          {buffered && ` · ${String(Math.round(p.budget.priceBuffer * 100))}% price buffer`}
+          {p.change.averagePer10k !== null &&
+            ` · average gain ${signed(p.change.averagePer10k, 4)} per 10,000 coins spent`}
+        </p>
+        <StageTable plan={p} />
+      </Section>
     </>
   );
 }

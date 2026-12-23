@@ -44,14 +44,17 @@ export function Panel({
   actions,
   children,
   className,
+  id,
 }: {
   title?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
   className?: string;
+  /** Anchor for "Edit settings"-style jumps. */
+  id?: string;
 }) {
   return (
-    <section className={`panel${className ? ` ${className}` : ""}`}>
+    <section className={`panel${className ? ` ${className}` : ""}`} id={id}>
       {(title !== undefined || actions !== undefined) && (
         <header className="panel-head">
           {title !== undefined && <h2 className="panel-title">{title}</h2>}
@@ -153,7 +156,7 @@ export function Drawer({
     if (!open) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const node = ref.current;
-    node?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+    node?.querySelector<HTMLElement>("[data-autofocus]")?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -180,7 +183,8 @@ export function Drawer({
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
-      previous?.focus();
+      // Back to where the user was: no scroll jump when a panel closes.
+      previous?.focus({ preventScroll: true });
     };
   }, [open, onClose]);
   if (!open) return null;

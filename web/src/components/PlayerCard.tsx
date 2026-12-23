@@ -4,7 +4,7 @@
  * for licensed images, badges and nation identifiers but renders nothing
  * until an authorized source exists.
  */
-import { fmt1 } from "../lib/format.js";
+import { CLASSIFICATION_LABEL, fmt1 } from "../lib/format.js";
 import type { ClubCardDto, DisplaySlotDto } from "../types.js";
 import { ChemPips } from "./ui.js";
 
@@ -25,6 +25,15 @@ export function pitchName(card: Pick<ClubCardDto, "name" | "shortName" | "ref">)
   return card.shortName ?? card.name ?? card.ref;
 }
 
+/** The card version's verified name (e.g. a promo name); null when not verified. */
+export function versionLabel(card: Pick<ClubCardDto, "metadata">): string | null {
+  const v = card.metadata.versionName;
+  return v.status === "verified" ? v.value : null;
+}
+
+const FIT_TITLE =
+  "Positional fit: how well this card suits the position under this app's scoring model (0–100). Not an in-game rating.";
+
 export function ClubCard({
   card,
   onOpen,
@@ -39,6 +48,8 @@ export function ClubCard({
       ? card.scores.find((s) => s.position === scorePosition)
       : card.bestScore;
   const key = new Set(card.keyAttributes);
+  const version = versionLabel(card);
+  const declared = card.classification !== "unknown" && card.classification !== "standard";
   return (
     <button
       type="button"
@@ -46,14 +57,16 @@ export function ClubCard({
       onClick={() => {
         onOpen(card);
       }}
-      aria-label={`${displayName(card)}, rated ${String(card.rating)}, ${card.preferred}. Open details.`}
+      aria-label={`${displayName(card)}${version ? `, ${version}` : ""}, rated ${String(card.rating)}, ${card.preferred}${card.loan ? ", loan" : ""}. Open details.`}
     >
       <span className="pcard-head">
         <span className="pcard-rating">{card.rating}</span>
         <span className="pcard-positions">
           <span className="pcard-pos">{card.preferred}</span>
           {card.alternates.length > 0 && (
-            <span className="pcard-alts">{card.alternates.join(" ")}</span>
+            <span className="pcard-alts" title={`Also plays ${card.alternates.join(", ")}`}>
+              also {card.alternates.join(" · ")}
+            </span>
           )}
         </span>
         {/* card.media is reserved for licensed portraits, badges and flags (all null today). */}
@@ -61,11 +74,11 @@ export function ClubCard({
       <span className="pcard-identity">
         <span
           className={card.name === null ? "pcard-name pcard-name-ref" : "pcard-name"}
-          title={card.name ?? "Name not verified"}
+          title={card.name ?? "No verified name for this card version; shown by its reference"}
         >
-          {displayName(card)}
+          {pitchName(card)}
         </span>
-        {card.name !== null && <span className="pcard-ref">{card.ref}</span>}
+        {version !== null && <span className="pcard-version">{version}</span>}
       </span>
       <span className="pcard-face">
         {card.face.map((f) => (
@@ -77,19 +90,26 @@ export function ClubCard({
       </span>
       <span className="pcard-foot">
         {shown ? (
-          <span className="pcard-score" title="Heuristic positional suitability (this app's model)">
-            <span className="pcard-score-pos">{shown.position}</span>
+          <span className="pcard-score" title={FIT_TITLE}>
+            <span className="pcard-score-pos">
+              {scorePosition ? "Fit" : "Best fit"} {shown.position}
+            </span>
             <span className="pcard-score-bar" aria-hidden="true">
               <span style={{ width: `${String(Math.max(0, Math.min(100, shown.score)))}%` }} />
             </span>
             <strong>{fmt1(shown.score)}</strong>
           </span>
         ) : (
-          <span className="pcard-score muted">Not eligible</span>
+          <span className="pcard-score muted">Can&apos;t play {scorePosition ?? "here"}</span>
         )}
       </span>
       <span className="pcard-flags">
         {card.specialVersion && <span className="flag flag-special">Special</span>}
+        {declared && (
+          <span className="flag flag-special" title="Declared by you">
+            {CLASSIFICATION_LABEL[card.classification] ?? card.classification}
+          </span>
+        )}
         {card.loan && <span className="flag flag-loan">Loan</span>}
         {card.locked && (
           <span className="flag flag-lock" title="Locked into every XI">

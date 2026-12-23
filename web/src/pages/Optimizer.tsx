@@ -1,13 +1,14 @@
 /**
- * Lineup Optimizer: presets and settings, execution with real progress and
- * cancellation, the (persisted) result with interactive editing, saving, and
- * comparisons.
+ * Squad Builder (route #/optimizer): settings (primary controls, Advanced,
+ * Experimental), execution with real progress and cancellation, the
+ * (persisted) result with interactive editing, saving, and comparisons.
  */
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { api, errorText } from "../api.js";
 import { Compare } from "../components/Compare.js";
 import { LineupView, type EditingApi, type LineupSource } from "../components/LineupView.js";
-import { displayName } from "../components/PlayerCard.js";
+import { ManagerPicker } from "../components/ManagerPicker.js";
+import { displayName, pitchName } from "../components/PlayerCard.js";
 import { ScoringModeSelect } from "../components/ScoreBreakdown.js";
 import { Badge, Banner, Empty, Panel, Segmented, Spinner } from "../components/ui.js";
 import {
@@ -29,7 +30,7 @@ import {
   TERMINAL,
   toRequest,
 } from "../lib/jobs.js";
-import { activePreset, applyPreset, PRESETS } from "../lib/settings.js";
+import { managerChoices } from "../lib/labels.js";
 import { DEFAULT_SETTINGS, useStore, type OptimizerSettings, type Page } from "../store.js";
 import type { JobDto, OptimizeRequestDto, ResultRecordDto } from "../types.js";
 
@@ -37,6 +38,36 @@ let currentJobToken = 0;
 
 /** The optimizer's own incomplete-club warning, shown once at the top of the page instead. */
 const INCOMPLETE_WARNING = /club data is incomplete/i;
+
+/** Phones show the result first; this jumps back to the settings form. */
+function editSettings(): void {
+  const form = document.getElementById("squad-settings");
+  form?.scrollIntoView({ behavior: "smooth", block: "start" });
+  form?.querySelector<HTMLElement>("select, input")?.focus({ preventScroll: true });
+}
+
+const EDIT_SETTINGS = (
+  <button type="button" className="btn btn-sm edit-settings" onClick={editSettings}>
+    Edit settings
+  </button>
+);
+
+const GOAL_HELP: Record<OptimizerSettings["objective"], string> = {
+  balanced: "Strong players in their best positions, with chemistry counted too.",
+  quality: "The strongest positional fit for every slot; chemistry is ignored.",
+  "chemistry-first": "As much team chemistry as possible, then the strongest players.",
+  "chemistry-adjusted":
+    "Experimental: set in Experimental options below. Switch back to a standard goal there.",
+};
+
+/** Playing styles in plain words; profiles without one fall back to their own description. */
+const PLAYING_STYLE_HELP: Readonly<Record<string, string>> = {
+  balanced: "No emphasis: each position weighs its usual attributes.",
+  counter:
+    "Favours pace and dribbling for quick attacks; passing and physical count a little less.",
+  possession: "Favours passing and dribbling; pace and physical count less.",
+  defensive: "Favours defending and physical strength; shooting and dribbling count less.",
+};
 
 export function Optimizer({ go }: { go: (p: Page) => void }) {
   const store = useStore();
@@ -60,11 +91,19 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
   const [starting, setStarting] = useState(false);
   const ids = {
     formation: useId(),
+    goal: useId(),
     profile: useId(),
     count: useId(),
     weight: useId(),
     minChem: useId(),
   };
+  const adjusted = s.objective === "chemistry-adjusted";
+  const experimental = adjusted || s.scoringMode !== "baseline";
+  // Experimental options start collapsed, and open whenever one is in use.
+  const [experimentalOpen, setExperimentalOpen] = useState(experimental);
+  useEffect(() => {
+    if (experimental) setExperimentalOpen(true);
+  }, [experimental]);
 
   const set = <K extends keyof OptimizerSettings>(k: K, v: OptimizerSettings[K]) => {
     setSettings((x) => ({ ...x, [k]: v }));
@@ -75,7 +114,12 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
   );
   const formation = meta?.formations.find((f) => f.id === s.formationIds[0]);
   const budgets = prefs?.budgets ?? { quick: 3000, standard: 10000, thorough: 30000 };
-  const preset = activePreset(s);
+  const choices = useMemo(() => managerChoices(club?.cards ?? []), [club]);
+  const settingsSummary = [
+    `${String(prefs?.locked.length ?? 0)} locked`,
+    `${String(prefs?.excluded.length ?? 0)} excluded`,
+    s.includeActiveLoans ? "loans included" : "loans excluded",
+  ].join(" · ");
   const savedLocks = prefs ? locksFor(s, prefs) : [];
   const byId = new Map((club?.cards ?? []).map((c) => [c.itemId, c]));
 
@@ -134,10 +178,10 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
   if (!club) {
     return (
       <div className="page">
-        <h1 className="page-title">Lineup Optimizer</h1>
+        <h1 className="page-title">Squad Builder</h1>
         <Panel>
           <Empty title="Import a club first">
-            <p className="muted">The optimizer works on your imported cards.</p>
+            <p className="muted">The Squad Builder works on your imported cards.</p>
             <button
               type="button"
               className="btn btn-primary"
@@ -156,7 +200,7 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
   return (
     <div className="page">
       <div className="page-head">
-        <h1 className="page-title">Lineup Optimizer</h1>
+        <h1 className="page-title">Squad Builder</h1>
         <span className="muted small">
           {club.snapshot.playerCount} cards ·{" "}
           {club.snapshot.complete ? (
@@ -168,30 +212,8 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
           )}
         </span>
       </div>
-      <div className="opt-layout">
-        <Panel title="Settings" className="opt-config">
-          <div className="presets" role="group" aria-label="Presets">
-            {PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={preset === p.id ? "preset preset-on" : "preset"}
-                aria-pressed={preset === p.id}
-                title={p.description}
-                onClick={() => {
-                  setSettings((x) => applyPreset(x, p.id));
-                }}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
-          {preset === "full-chemistry" && (
-            <p className="muted small">
-              Requires 33/33. If no XI from your cards can reach it, the result says so; the
-              requirement is never relaxed.
-            </p>
-          )}
+      <div className={record || job ? "opt-layout has-result" : "opt-layout"}>
+        <Panel title="Settings" className="opt-config" id="squad-settings">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -210,7 +232,7 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                 {formations.map((f) => (
                   <option key={f.id} value={f.id}>
                     {f.id}
-                    {f.verification === "verified" ? " (verified)" : ` (${f.verification})`}
+                    {f.verification === "verified" ? "" : " (layout unverified)"}
                   </option>
                 ))}
               </select>
@@ -220,11 +242,34 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                 {formation.notes ?? "This slot layout has not been verified in-game."}
               </Banner>
             )}
+            <label className="field" htmlFor={ids.goal}>
+              <span>Goal</span>
+              <select
+                id={ids.goal}
+                value={s.objective}
+                disabled={adjusted}
+                aria-describedby={`${ids.goal}-help`}
+                onChange={(e) => {
+                  set("objective", e.target.value as OptimizerSettings["objective"]);
+                }}
+              >
+                <option value="balanced">Balanced: quality and chemistry</option>
+                <option value="quality">Best individual quality</option>
+                <option value="chemistry-first">Highest chemistry</option>
+                {adjusted && (
+                  <option value="chemistry-adjusted">Chemistry-adjusted (experimental)</option>
+                )}
+              </select>
+              <span id={`${ids.goal}-help`} className="muted small">
+                {GOAL_HELP[s.objective]}
+              </span>
+            </label>
             <label className="field" htmlFor={ids.profile}>
-              <span>Tactical profile</span>
+              <span>Playing style</span>
               <select
                 id={ids.profile}
                 value={s.profileId}
+                aria-describedby={`${ids.profile}-help`}
                 onChange={(e) => {
                   set("profileId", e.target.value);
                 }}
@@ -235,151 +280,91 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                   </option>
                 ))}
               </select>
+              <span id={`${ids.profile}-help`} className="muted small">
+                {PLAYING_STYLE_HELP[s.profileId] ??
+                  meta?.profiles.find((p) => p.id === s.profileId)?.description}
+              </span>
             </label>
-            <ScoringModeSelect
-              id="optimizer-scoring-mode"
-              value={s.scoringMode}
-              modes={meta?.scoringModes ?? []}
-              onChange={(m) => {
-                set("scoringMode", m);
-              }}
-            />
-            <div className="field">
-              <span>Objective</span>
-              <Segmented
-                label="Objective"
-                value={s.objective}
-                onChange={(v) => {
-                  set("objective", v);
+            <label className="field" htmlFor={ids.minChem}>
+              <span>Minimum team chemistry</span>
+              <input
+                id={ids.minChem}
+                type="number"
+                min={0}
+                max={33}
+                value={s.minChemistry}
+                aria-describedby={`${ids.minChem}-help`}
+                onChange={(e) => {
+                  set("minChemistry", Number(e.target.value));
                 }}
-                options={[
-                  {
-                    value: "balanced",
-                    label: "Balanced",
-                    hint: "Positional quality plus weighted chemistry",
-                  },
-                  { value: "quality", label: "Max quality", hint: "Positional quality only" },
-                  {
-                    value: "chemistry-first",
-                    label: "Max chemistry",
-                    hint: "Chemistry first, then quality",
-                  },
-                  ...(status?.chemistryStyles
-                    ? [
-                        {
-                          value: "chemistry-adjusted" as const,
-                          label: "Chem-adjusted",
-                          hint: "Experimental: each player's score includes their chemistry style's boosts at their own chemistry (provider table, not verified in-game)",
-                        },
-                      ]
-                    : []),
-                ]}
               />
-            </div>
-            {s.objective === "chemistry-adjusted" && (
-              <p className="muted small" role="note">
-                <Badge tone="warn">Experimental</Badge> Scores include chemistry-style boosts from a
-                provider table ({status?.chemistryStyles?.id ?? "not set up"}), not verified
-                in-game. Chemistry counts only through those boosts (no chemistry weight); a minimum
-                chemistry still applies. Objective values are not comparable with other objectives.
-              </p>
-            )}
-            {s.objective === "chemistry-adjusted" && (
-              <div className="field">
-                <span>Chemistry styles</span>
-                <Segmented
-                  label="Chemistry-style policy"
-                  value={s.stylePolicy}
+              <span id={`${ids.minChem}-help`} className="muted small">
+                0 = no minimum, 33 = full chemistry. Never relaxed: if no XI from your cards reaches
+                it, the result says so.
+              </span>
+            </label>
+            <fieldset className="fieldset">
+              <legend>Manager (optional)</legend>
+              <div className="grid-2">
+                <ManagerPicker
+                  label="Nation"
+                  value={s.managerNation}
+                  choices={choices.nations}
                   onChange={(v) => {
-                    set("stylePolicy", v);
+                    set("managerNation", v);
                   }}
-                  options={[
-                    {
-                      value: "equipped",
-                      label: "Use equipped styles",
-                      hint: "Each player keeps the chemistry style on the card (default)",
-                    },
-                    {
-                      value: "optimize",
-                      label: "Optimize styles",
-                      hint: "Experimental: each player is scored with the best compatible style for their slot and chemistry",
-                    },
-                  ]}
                 />
-                {s.stylePolicy === "optimize" && (
-                  <p className="muted small" role="note">
-                    <Badge tone="warn">Hypothetical</Badge> Assumes you can apply any compatible
-                    chemistry style (no prices or inventory). Your cards are not changed; the result
-                    lists the style changes it assumes.
-                  </p>
-                )}
+                <ManagerPicker
+                  label="League"
+                  value={s.managerLeague}
+                  choices={choices.leagues}
+                  onChange={(v) => {
+                    set("managerLeague", v);
+                  }}
+                />
               </div>
-            )}
-            <div className="field">
-              <span>Search</span>
-              <Segmented
-                label="Search duration"
-                value={s.mode}
-                onChange={(v) => {
-                  set("mode", v);
-                }}
-                options={[
-                  { value: "quick", label: `Quick ${seconds(budgets.quick)}` },
-                  { value: "standard", label: `Standard ${seconds(budgets.standard)}` },
-                  { value: "thorough", label: `Thorough ${seconds(budgets.thorough)}` },
-                  { value: "custom", label: "Custom" },
-                ]}
-              />
-            </div>
-            {s.mode === "custom" && (
-              <label className="field">
-                <span>Duration (seconds, 1–120)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={120}
-                  value={s.customSeconds}
-                  onChange={(e) => {
-                    set("customSeconds", Number(e.target.value));
-                  }}
-                />
-              </label>
-            )}
-            <p className="muted small">
-              {prefs?.locked.length ?? 0} locked into every XI · {savedLocks.length} slot lock
-              {savedLocks.length === 1 ? "" : "s"} · {prefs?.excluded.length ?? 0} excluded
-            </p>
+              <p className="muted small">
+                Nations and leagues with a known name in your club. Others can be entered by ID
+                under Advanced settings.
+              </p>
+            </fieldset>
 
             <details className="advanced">
-              <summary>Advanced</summary>
-              <label className="field" htmlFor={ids.weight}>
-                <span>Chemistry weight {s.objective !== "balanced" && "(balanced only)"}</span>
-                <input
-                  id={ids.weight}
-                  type="number"
-                  min={0}
-                  max={100}
-                  step={0.5}
-                  disabled={s.objective !== "balanced"}
-                  value={s.chemistryWeight}
-                  onChange={(e) => {
-                    set("chemistryWeight", Number(e.target.value));
+              <summary>Advanced settings</summary>
+              <div className="field">
+                <span>Search time</span>
+                <Segmented
+                  label="Search duration"
+                  value={s.mode}
+                  onChange={(v) => {
+                    set("mode", v);
                   }}
+                  options={[
+                    { value: "quick", label: `Quick ${seconds(budgets.quick)}` },
+                    { value: "standard", label: `Standard ${seconds(budgets.standard)}` },
+                    { value: "thorough", label: `Thorough ${seconds(budgets.thorough)}` },
+                    { value: "custom", label: "Custom" },
+                  ]}
                 />
-              </label>
-              <label className="field" htmlFor={ids.minChem}>
-                <span>Minimum chemistry (0–33)</span>
-                <input
-                  id={ids.minChem}
-                  type="number"
-                  min={0}
-                  max={33}
-                  value={s.minChemistry}
-                  onChange={(e) => {
-                    set("minChemistry", Number(e.target.value));
-                  }}
-                />
-              </label>
+                <span className="muted small">
+                  Longer searches can prove that no better XI exists; the result says whether they
+                  did.
+                </span>
+              </div>
+              {s.mode === "custom" && (
+                <label className="field">
+                  <span>Duration (seconds, 1–120)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={s.customSeconds}
+                    onChange={(e) => {
+                      set("customSeconds", Number(e.target.value));
+                    }}
+                  />
+                </label>
+              )}
               <label className="field" htmlFor={ids.count}>
                 <span>Number of lineups</span>
                 <input
@@ -392,6 +377,25 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                     set("count", Number(e.target.value));
                   }}
                 />
+              </label>
+              <label className="field" htmlFor={ids.weight}>
+                <span>Chemistry weight {s.objective !== "balanced" && "(balanced goal only)"}</span>
+                <input
+                  id={ids.weight}
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.5}
+                  disabled={s.objective !== "balanced"}
+                  aria-describedby={`${ids.weight}-help`}
+                  value={s.chemistryWeight}
+                  onChange={(e) => {
+                    set("chemistryWeight", Number(e.target.value));
+                  }}
+                />
+                <span id={`${ids.weight}-help`} className="muted small">
+                  How much each chemistry point counts against positional quality (default 5).
+                </span>
               </label>
               <label className="check">
                 <input
@@ -429,7 +433,7 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                 Allow formations with unverified layouts
               </label>
               <fieldset className="fieldset">
-                <legend>Manager (optional, raw IDs)</legend>
+                <legend>Manager by ID</legend>
                 <div className="grid-2">
                   <label className="field">
                     <span>Nation ID</span>
@@ -452,9 +456,15 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                     />
                   </label>
                 </div>
+                <p className="muted small">For nations or leagues without a known name.</p>
               </fieldset>
               <fieldset className="fieldset">
-                <legend>Slot locks for {s.formationIds[0]}</legend>
+                <legend>Locks and exclusions</legend>
+                <p className="muted small">
+                  {prefs?.locked.length ?? 0} locked into every XI · {prefs?.excluded.length ?? 0}{" "}
+                  excluded (set from a player&apos;s details in My Club).
+                </p>
+                <p className="small">Slot locks for {s.formationIds[0]}:</p>
                 {savedLocks.length === 0 ? (
                   <p className="muted small">
                     None. Lock a player from the pitch: click the player, then “Lock to slot”.
@@ -466,7 +476,7 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                       return (
                         <li key={l.slotId} className="row">
                           <span>
-                            {l.slotId}: {c ? displayName(c) : l.itemId}
+                            {l.slotId}: {c ? pitchName(c) : l.itemId}
                           </span>
                           <button
                             type="button"
@@ -485,8 +495,99 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
               </fieldset>
             </details>
 
+            <details
+              className="advanced experimental"
+              open={experimentalOpen}
+              onToggle={(e) => {
+                setExperimentalOpen(e.currentTarget.open);
+              }}
+            >
+              <summary>
+                Experimental options {experimental && <Badge tone="warn">on</Badge>}
+              </summary>
+              <p className="muted small">
+                These rely on provider data and inferred mappings that have not been verified
+                in-game. The defaults (standard scoring, a standard goal) use none of them.
+              </p>
+              <ScoringModeSelect
+                id="optimizer-scoring-mode"
+                value={s.scoringMode}
+                modes={meta?.scoringModes ?? []}
+                onChange={(m) => {
+                  set("scoringMode", m);
+                }}
+              />
+              {status?.chemistryStyles ? (
+                <div className="field">
+                  <span>Chemistry styles in scores</span>
+                  <Segmented
+                    label="Objective type"
+                    value={adjusted ? "adjusted" : "standard"}
+                    onChange={(v) => {
+                      set("objective", v === "adjusted" ? "chemistry-adjusted" : "balanced");
+                    }}
+                    options={[
+                      {
+                        value: "standard",
+                        label: "Standard goal",
+                        hint: "Use the goal chosen above (default)",
+                      },
+                      {
+                        value: "adjusted",
+                        label: "Chem-adjusted",
+                        hint: "Each player's score includes their chemistry style's boosts at their own chemistry",
+                      },
+                    ]}
+                  />
+                </div>
+              ) : (
+                <p className="muted small">
+                  Chemistry-adjusted scoring needs a local chemistry-style table (not set up).
+                </p>
+              )}
+              {adjusted && (
+                <p className="muted small" role="note">
+                  <Badge tone="warn">Experimental</Badge> Scores include chemistry-style boosts from
+                  a provider table, not verified in-game. Chemistry counts only through those boosts
+                  (no chemistry weight); the minimum chemistry still applies. Its numbers are not
+                  comparable with other goals.
+                </p>
+              )}
+              {adjusted && (
+                <div className="field">
+                  <span>Chemistry styles</span>
+                  <Segmented
+                    label="Chemistry-style policy"
+                    value={s.stylePolicy}
+                    onChange={(v) => {
+                      set("stylePolicy", v);
+                    }}
+                    options={[
+                      {
+                        value: "equipped",
+                        label: "Use equipped styles",
+                        hint: "Each player keeps the chemistry style on the card (default)",
+                      },
+                      {
+                        value: "optimize",
+                        label: "Optimize styles",
+                        hint: "Each player is scored with the best compatible style for their slot and chemistry",
+                      },
+                    ]}
+                  />
+                  {s.stylePolicy === "optimize" && (
+                    <p className="muted small" role="note">
+                      <Badge tone="warn">Hypothetical</Badge> Assumes you can apply any compatible
+                      chemistry style (no prices or inventory). Your cards are not changed; the
+                      result lists the style changes it assumes.
+                    </p>
+                  )}
+                </div>
+              )}
+            </details>
+
             {error !== null && (
-              <Banner tone="bad" title="Cannot optimize">
+              <Banner tone="bad" title="Cannot build a squad">
                 {error}
               </Banner>
             )}
@@ -496,7 +597,7 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
                 className="btn btn-primary btn-lg"
                 disabled={running || starting || !prefs}
               >
-                {running ? "Optimizing…" : "Generate XI"}
+                {running ? "Building…" : "Generate XI"}
               </button>
               <button
                 type="button"
@@ -510,7 +611,7 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
               </button>
             </div>
             <p className="muted small">
-              Search budget: {seconds(prefs ? budgetFor(s, budgets) : 0)}, end to end.
+              {settingsSummary} · search up to {seconds(prefs ? budgetFor(s, budgets) : 0)}
             </p>
           </form>
         </Panel>
@@ -533,9 +634,9 @@ export function Optimizer({ go }: { go: (p: Page) => void }) {
               <Panel>
                 <Empty title="Ready when you are">
                   <p className="muted">
-                    Pick a preset or adjust the settings, then Generate XI. Defaults: verified
-                    4-3-3, balanced profile and objective, chemistry weight 5, loans excluded, one
-                    lineup, quick search.
+                    Choose a formation, goal and playing style, then Generate XI. The defaults
+                    (4-3-3, balanced goal and playing style, no minimum chemistry, loans excluded)
+                    work well for a first squad.
                   </p>
                 </Empty>
               </Panel>
@@ -658,39 +759,34 @@ function ResultPanel({
   const label = resultLabel(r);
   const warnings = r.warnings.filter((w) => !INCOMPLETE_WARNING.test(w));
   const stale = record.snapshot.newerSnapshotAt;
+  const adjustedRecord = record.settings.objective === "chemistry-adjusted";
+  const experimentalRecord = adjustedRecord || record.scoring.mode !== "baseline";
   const header = (
     <>
-      <p className="row small" aria-label="Scoring used">
+      <p className="row small result-note" aria-label="Scoring used">
         <Badge tone={record.scoring.mode === "enhanced-experimental" ? "warn" : "neutral"}>
           Scoring: {SCORING_MODE_LABEL[record.scoring.mode]}
         </Badge>
-        {record.scoring.reference && (
-          <span className="muted">
-            reference {record.scoring.reference.id} (frozen{" "}
-            {dateTime(record.scoring.reference.createdAt)})
-          </span>
-        )}
-        {record.scoring.mode === "enhanced-experimental" && (
-          <span className="muted">PlayStyle points rest on inferred mappings.</span>
-        )}
-        {record.settings.objective === "chemistry-adjusted" && (
+        {adjustedRecord && (
           <>
             <Badge tone="warn">Chemistry-adjusted (experimental)</Badge>
-            <span className="muted">
-              chemistry-style table {record.scoring.chemistryStyles?.id ?? "missing"} (provider
-              data, not verified in-game). Objective values are not comparable with other
-              objectives.
-            </span>
             <Badge tone={record.scoring.stylePolicy === "optimize" ? "warn" : "neutral"}>
               {STYLE_POLICY_LABEL[record.scoring.stylePolicy ?? "equipped"]}
             </Badge>
           </>
         )}
+        {!fromJob && <span className="muted">Saved result from {dateTime(record.savedAt)}</span>}
       </p>
-      {!fromJob && (
-        <p className="muted small">
-          Saved result from {dateTime(record.savedAt)} · {record.profile.name} v
-          {record.profile.version} · ruleset {record.ruleset.id} v{record.ruleset.version}
+      {experimentalRecord && (
+        <p className="muted small result-note">
+          Experimental:{" "}
+          {record.scoring.mode === "enhanced-experimental"
+            ? "PlayStyle points rest on inferred mappings. "
+            : ""}
+          {adjustedRecord
+            ? "Chemistry-style boosts come from provider data, not verified in-game. "
+            : ""}
+          Its numbers are not comparable with standard results.
         </p>
       )}
       {stale !== null && (
@@ -722,7 +818,7 @@ function ResultPanel({
     const minChem = record.settings.minChemistry;
     const infeasibleChem = r.status === "infeasible" && minChem > 0;
     return (
-      <Panel title="Recommended XI">
+      <Panel title="Recommended XI" actions={EDIT_SETTINGS}>
         {header}
         <Banner
           tone="bad"
@@ -785,7 +881,7 @@ function ResultPanel({
   };
 
   return (
-    <Panel title="Recommended XI">
+    <Panel title="Recommended XI" actions={EDIT_SETTINGS}>
       {header}
       {warnings.length > 0 && (
         <Banner tone="warn" title="Read before using this result">
@@ -930,6 +1026,32 @@ function ResultPanel({
         source={source}
         title={`Recommended XI number ${String(rank)}${edited ? " (edited)" : ""}`}
         editing={editing}
+        technical={
+          <>
+            <dt>Scoring</dt>
+            <dd>
+              {SCORING_MODE_LABEL[record.scoring.mode]}
+              {record.scoring.reference &&
+                ` · reference ${record.scoring.reference.id} (frozen ${dateTime(record.scoring.reference.createdAt)})`}
+            </dd>
+            {adjustedRecord && (
+              <>
+                <dt>Style table</dt>
+                <dd>
+                  {record.scoring.chemistryStyles?.id ?? "missing"} (provider data, not verified
+                  in-game)
+                </dd>
+              </>
+            )}
+            <dt>Model</dt>
+            <dd>
+              {record.profile.name} v{record.profile.version} · ruleset {record.ruleset.id} v
+              {record.ruleset.version}
+            </dd>
+            <dt>Saved</dt>
+            <dd>{dateTime(record.savedAt)}</dd>
+          </>
+        }
         {...(prefs && !disabled
           ? {
               onRerun: () => {

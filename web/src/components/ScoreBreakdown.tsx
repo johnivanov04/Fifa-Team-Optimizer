@@ -7,6 +7,7 @@
 import { fmt2, SCORING_MODE_LABEL } from "../lib/format.js";
 import type { ScoreBreakdownDto, ScoringMode, ScoringModeDto } from "../types.js";
 import { Badge } from "./ui.js";
+import { attributeName } from "../lib/labels.js";
 
 const signed = (n: number) => `${n >= 0 ? "+" : "−"}${fmt2(Math.abs(n))}`;
 
@@ -108,9 +109,9 @@ export function ScoreBreakdown({ b }: { b: ScoreBreakdownDto }) {
             <li
               key={x.attribute}
               className="chip chip-inferred"
-              title={`${x.attribute}: ${String(x.base)} → ${String(x.boosted)} (boost +${String(x.boost)}${x.applied < x.boost ? ", capped at 99" : ""}) × ${x.weight.toFixed(3)}`}
+              title={`${attributeName(x.attribute)}: ${String(x.base)} → ${String(x.boosted)} (boost +${String(x.boost)}${x.applied < x.boost ? ", capped at 99" : ""}) × ${x.weight.toFixed(3)}`}
             >
-              {x.attribute} +{x.applied} {signed(x.points)}
+              {attributeName(x.attribute)} +{x.applied} {signed(x.points)}
             </li>
           ))}
         </ul>

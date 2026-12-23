@@ -1,4 +1,4 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 
 export const SMALL_CLUB = "test-results/e2e-files/synthetic-club.json";
 export const LARGE_CLUB = "test-results/e2e-files/synthetic-large-club.json";
@@ -24,4 +24,22 @@ export function guard(page: Page, base: string): string[] {
   });
   page.on("pageerror", (e) => problems.push(`page error ${e.message}`));
   return problems;
+}
+
+/** Opens a collapsible section (a <details> with this summary text) unless it is already open. */
+export async function expand(scope: Page | Locator, summary: string | RegExp): Promise<void> {
+  const s = scope.locator("summary").filter({ hasText: summary }).first();
+  await expect(s).toBeVisible();
+  const open = await s.evaluate((el) => (el.parentElement as HTMLDetailsElement).open);
+  if (!open) await s.click();
+}
+
+/** The Squad Builder's Advanced settings (search time, lineups, weight, loans, locks). */
+export async function advanced(page: Page): Promise<void> {
+  await expand(page, "Advanced settings");
+}
+
+/** The Squad Builder's Experimental options (scoring modes, chemistry-adjusted, style policy). */
+export async function experimental(page: Page): Promise<void> {
+  await expand(page, "Experimental options");
 }

@@ -204,6 +204,37 @@ describe("preferences", () => {
     expect(after?.classification).toBe("icon");
     await api(s.base, "/api/preferences", { method: "PUT", body: prefs });
   });
+
+  it("keeps interface preferences, defaulting them for older preference files", async () => {
+    const prefs = (await api<PreferencesDto>(s.base, "/api/preferences")).body;
+    expect(prefs.checklistHidden).toBe(false);
+    expect(prefs.transferSettings).toBeNull();
+    // A file written before these fields existed still loads, with the defaults.
+    const older = Object.fromEntries(
+      Object.entries(prefs).filter(([k]) => k !== "checklistHidden" && k !== "transferSettings"),
+    );
+    const legacy = await api<PreferencesDto>(s.base, "/api/preferences", {
+      method: "PUT",
+      body: older,
+    });
+    expect(legacy.status).toBe(200);
+    expect(legacy.body.checklistHidden).toBe(false);
+    expect(legacy.body.transferSettings).toBeNull();
+    const saved = await api<PreferencesDto>(s.base, "/api/preferences", {
+      method: "PUT",
+      body: { ...prefs, checklistHidden: true, transferSettings: '{"version":1}' },
+    });
+    expect(saved.body.checklistHidden).toBe(true);
+    expect((await api<PreferencesDto>(s.base, "/api/preferences")).body.transferSettings).toBe(
+      '{"version":1}',
+    );
+    const tooLong = await api(s.base, "/api/preferences", {
+      method: "PUT",
+      body: { ...prefs, transferSettings: "x".repeat(8_001) },
+    });
+    expect(tooLong.status).toBe(400);
+    await api(s.base, "/api/preferences", { method: "PUT", body: prefs });
+  });
 });
 
 describe("optimization through the API", () => {

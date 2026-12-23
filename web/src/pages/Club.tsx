@@ -3,7 +3,7 @@
  */
 import { useDeferredValue, useId, useMemo, useState } from "react";
 import { ImportPanel, SnapshotPicker } from "../components/ImportPanel.js";
-import { ClubCard, displayName } from "../components/PlayerCard.js";
+import { ClubCard, displayName, versionLabel } from "../components/PlayerCard.js";
 import { PlayerDrawer } from "../components/PlayerDrawer.js";
 import { Badge, Empty, Panel, Segmented } from "../components/ui.js";
 import {
@@ -16,7 +16,7 @@ import {
   type CardFilters,
   type SortKey,
 } from "../lib/filters.js";
-import { fmt1, TRADEABILITY_LABEL } from "../lib/format.js";
+import { CLASSIFICATION_LABEL, fmt1, TRADEABILITY_LABEL } from "../lib/format.js";
 import { ScoringModeSelect } from "../components/ScoreBreakdown.js";
 import { useStore } from "../store.js";
 
@@ -46,6 +46,11 @@ export function Club() {
   const [sortKey, setSortKey] = useState<SortKey>("rating");
   const [selected, setSelected] = useState<number | null>(null);
   const [showImport, setShowImport] = useState(false);
+  // Filters sit open in a compact grid on wide screens and start collapsed on phones.
+  const [filtersOpen, setFiltersOpen] = useState(
+    () =>
+      typeof window.matchMedia !== "function" || window.matchMedia("(min-width: 761px)").matches,
+  );
   const search = useDeferredValue(filters.search);
   const ids = { search: useId(), sort: useId(), profile: useId() };
 
@@ -140,7 +145,7 @@ export function Club() {
               <input
                 id={ids.search}
                 type="search"
-                placeholder="Player, club, league, #reference or item ID"
+                placeholder="Player, card version, club or league"
                 value={filters.search}
                 onChange={(e) => {
                   set("search", e.target.value);
@@ -166,7 +171,7 @@ export function Club() {
               </select>
             </label>
             <label className="field" htmlFor={ids.profile}>
-              <span>Scores for</span>
+              <span>Playing style</span>
               <select
                 id={ids.profile}
                 value={clubProfileId}
@@ -200,7 +205,13 @@ export function Club() {
             />
           </div>
 
-          <details className="filters" open={nFilters > 0 ? true : undefined}>
+          <details
+            className="filters"
+            open={filtersOpen || nFilters > 0}
+            onToggle={(e) => {
+              setFiltersOpen(e.currentTarget.open);
+            }}
+          >
             <summary>
               Filters {nFilters > 0 && <Badge tone="blue">{nFilters} active</Badge>}
             </summary>
@@ -222,7 +233,7 @@ export function Club() {
                 </select>
               </label>
               <label className="field">
-                <span>League ID</span>
+                <span>League</span>
                 <select
                   value={filters.leagueId ?? ""}
                   onChange={(e) => {
@@ -232,13 +243,13 @@ export function Club() {
                   <option value="">Any</option>
                   {leagues.map((o) => (
                     <option key={o.value} value={o.value}>
-                      {o.label === null ? o.value : `${o.label} · ${String(o.value)}`} ({o.count})
+                      {o.label ?? `ID ${String(o.value)}`} ({o.count})
                     </option>
                   ))}
                 </select>
               </label>
               <label className="field">
-                <span>Nation ID</span>
+                <span>Nation</span>
                 <select
                   value={filters.nationId ?? ""}
                   onChange={(e) => {
@@ -248,13 +259,13 @@ export function Club() {
                   <option value="">Any</option>
                   {nations.map((o) => (
                     <option key={o.value} value={o.value}>
-                      {o.label === null ? o.value : `${o.label} · ${String(o.value)}`} ({o.count})
+                      {o.label ?? `ID ${String(o.value)}`} ({o.count})
                     </option>
                   ))}
                 </select>
               </label>
               <label className="field">
-                <span>Club ID</span>
+                <span>Club</span>
                 <select
                   value={filters.clubId ?? ""}
                   onChange={(e) => {
@@ -264,7 +275,7 @@ export function Club() {
                   <option value="">Any</option>
                   {clubs.map((o) => (
                     <option key={o.value} value={o.value}>
-                      {o.label === null ? o.value : `${o.label} · ${String(o.value)}`} ({o.count})
+                      {o.label ?? `ID ${String(o.value)}`} ({o.count})
                     </option>
                   ))}
                 </select>
@@ -370,7 +381,7 @@ export function Club() {
                     <th scope="col" className="num">
                       {scorePos ? `Score ${scorePos}` : "Best score"}
                     </th>
-                    <th scope="col">Club / League / Nation</th>
+                    <th scope="col">Club · League · Nation</th>
                     <th scope="col">Trade</th>
                     <th scope="col">Flags</th>
                   </tr>
@@ -390,6 +401,9 @@ export function Club() {
                           >
                             {displayName(c)}
                           </button>
+                          {versionLabel(c) !== null && (
+                            <span className="muted small"> {versionLabel(c)}</span>
+                          )}
                         </td>
                         <td className="num">{c.rating}</td>
                         <td>{c.preferred}</td>
@@ -401,7 +415,13 @@ export function Club() {
                           )}
                         </td>
                         <td className="muted">
-                          {c.clubId ?? "?"} / {c.leagueId ?? "?"} / {c.nationId ?? "?"}
+                          {[
+                            [c.metadata.club.name, c.clubId],
+                            [c.metadata.league.name, c.leagueId],
+                            [c.metadata.nation.name, c.nationId],
+                          ]
+                            .map(([n, id]) => n ?? (id === null ? "?" : `ID ${String(id)}`))
+                            .join(" · ")}
                         </td>
                         <td>{TRADEABILITY_LABEL[c.tradeability]}</td>
                         <td>
@@ -410,7 +430,9 @@ export function Club() {
                           {c.locked && <Badge tone="gold">Locked</Badge>}
                           {c.excluded && <Badge tone="bad">Excluded</Badge>}
                           {c.classification !== "unknown" && (
-                            <Badge tone="green">{c.classification}</Badge>
+                            <Badge tone="green">
+                              {CLASSIFICATION_LABEL[c.classification] ?? c.classification}
+                            </Badge>
                           )}
                         </td>
                       </tr>

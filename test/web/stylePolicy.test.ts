@@ -21,6 +21,8 @@ const prefs: PreferencesDto = {
   positionLocks: [],
   classifications: {},
   budgets: { quick: 3000, standard: 10000, thorough: 30000 },
+  checklistHidden: false,
+  transferSettings: null,
 };
 
 describe("requests", () => {

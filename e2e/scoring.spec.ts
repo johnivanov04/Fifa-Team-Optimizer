@@ -5,7 +5,7 @@
  * Synthetic club and metadata only.
  */
 import { expect, test, type Page } from "@playwright/test";
-import { guard, importClub, SMALL_CLUB } from "./helpers.js";
+import { guard, importClub, SMALL_CLUB, advanced, experimental } from "./helpers.js";
 
 async function ensureClub(page: Page): Promise<void> {
   await page.goto("/#/club");
@@ -109,9 +109,12 @@ test("the experimental chemistry-adjusted objective is labelled and explained", 
 
   await page.goto("/#/optimizer");
   await expect(page.getByLabel("Scoring mode")).toHaveValue("baseline");
+  await experimental(page);
   await page.getByRole("radio", { name: "Chem-adjusted" }).click();
   await expect(page.getByRole("note").getByText(/not verified in-game/)).toBeVisible();
-  await page.getByText("Advanced").click();
+  // The goal selector shows the experimental goal and is locked while it is on.
+  await expect(page.getByRole("combobox", { name: /^Goal/ })).toBeDisabled();
+  await advanced(page);
   await expect(page.getByLabel(/Chemistry weight/)).toBeDisabled();
   await page.getByRole("radio", { name: /Thorough/ }).click();
   await page.getByRole("button", { name: "Generate XI" }).click();
@@ -132,7 +135,7 @@ test("the experimental chemistry-adjusted objective is labelled and explained", 
   await page.keyboard.press("Escape");
 
   // Leave the default objective for the other tests.
-  await page.getByRole("radio", { name: "Balanced" }).click();
+  await page.getByRole("radio", { name: "Standard goal" }).click();
   expect(problems).toEqual([]);
 });
 
@@ -154,10 +157,12 @@ test("chemistry-style recommendations and the optimized-styles policy are labell
   await page.keyboard.press("Escape");
 
   await page.goto("/#/optimizer");
+  await experimental(page);
   await page.getByRole("radio", { name: "Chem-adjusted" }).click();
   await expect(page.getByRole("radio", { name: "Use equipped styles" })).toBeChecked();
   await page.getByRole("radio", { name: "Optimize styles" }).click();
   await expect(page.getByRole("note").getByText(/no prices or inventory/)).toBeVisible();
+  await advanced(page);
   await page.getByRole("radio", { name: /Thorough/ }).click();
   await page.getByRole("button", { name: "Generate XI" }).click();
   await expect(page.getByText("Optimization finished.")).toBeVisible({ timeout: 45_000 });
@@ -188,6 +193,6 @@ test("chemistry-style recommendations and the optimized-styles policy are labell
 
   // Leave the defaults for the other tests.
   await page.getByRole("radio", { name: "Use equipped styles" }).click();
-  await page.getByRole("radio", { name: "Balanced" }).click();
+  await page.getByRole("radio", { name: "Standard goal" }).click();
   expect(problems).toEqual([]);
 });

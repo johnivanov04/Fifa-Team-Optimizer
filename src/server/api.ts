@@ -372,6 +372,10 @@ export interface PreferencesDto {
     readonly standard: number;
     readonly thorough: number;
   };
+  /** The Overview's getting-started checklist was dismissed. */
+  readonly checklistHidden: boolean;
+  /** The Transfers page's own settings (serialised by the web app), or null for defaults. */
+  readonly transferSettings: string | null;
 }
 
 export interface FormationDto {

@@ -1,6 +1,8 @@
 /**
- * Club card detail: verified values only, unknowns stated, plus the user's
- * optimization controls (lock, exclude, declared chemistry classification).
+ * Club card detail in sections (overview, attributes, PlayStyles and roles,
+ * chemistry, technical and evidence details): verified values only, unknowns
+ * stated, plus the user's optimization controls (lock, exclude, declared
+ * chemistry classification).
  */
 import { useState } from "react";
 import { errorText } from "../api.js";
@@ -9,8 +11,14 @@ import { useStore } from "../store.js";
 import type { ClubCardDto, CodeDto, DeclaredClassification } from "../types.js";
 import { ScoreBreakdown } from "./ScoreBreakdown.js";
 import { PlayerStyleRecommendations } from "./ChemistryStyles.js";
-import { MetadataPanel } from "./MetadataPanel.js";
-import { displayName } from "./PlayerCard.js";
+import {
+  DetailedAttributes,
+  MetaEvidence,
+  MetaFacts,
+  NamedPlayStyles,
+  Roles,
+} from "./MetadataPanel.js";
+import { displayName, versionLabel } from "./PlayerCard.js";
 import { Badge, Drawer } from "./ui.js";
 
 function Codes({ title, codes }: { title: string; codes: readonly CodeDto[] }) {
@@ -34,11 +42,6 @@ function Codes({ title, codes }: { title: string; codes: readonly CodeDto[] }) {
       )}
     </div>
   );
-}
-
-function affiliationText(name: string | null, id: number | null): string {
-  if (id === null) return "Unknown";
-  return name === null ? `ID ${String(id)}` : `${name} (ID ${String(id)})`;
 }
 
 const DECLARABLE: readonly (DeclaredClassification | "")[] = [
@@ -104,6 +107,8 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
 
   const scores = [...card.scores].sort((a, b) => b.score - a.score);
   const maxScore = Math.max(1, ...scores.map((s) => s.score));
+  const version = versionLabel(card);
+  const declared = card.classification !== "unknown" && card.classification !== "standard";
   return (
     <Drawer open title={displayName(card)} onClose={onClose}>
       <div className="detail-hero">
@@ -112,21 +117,24 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
           <div className="detail-positions">
             <strong>{card.preferred}</strong>
             {card.alternates.length > 0 && (
-              <span className="muted"> · also {card.alternates.join(", ")}</span>
+              <span className="muted"> · also plays {card.alternates.join(", ")}</span>
             )}
           </div>
           <div className="badges">
             {card.name === null && (
               <Badge title="No verified metadata names this card">Name not verified</Badge>
             )}
-            {card.specialVersion && <Badge tone="blue">Special version</Badge>}
+            {version !== null && <Badge tone="blue">{version}</Badge>}
+            {card.specialVersion && version === null && <Badge tone="blue">Special version</Badge>}
+            {declared && (
+              <Badge tone="green" title="Declared by you">
+                {CLASSIFICATION_LABEL[card.classification] ?? card.classification}
+              </Badge>
+            )}
             <Badge>{TRADEABILITY_LABEL[card.tradeability]}</Badge>
             {card.loan && <Badge tone="warn">Loan</Badge>}
             {card.locked && <Badge tone="gold">Locked</Badge>}
             {card.excluded && <Badge tone="bad">Excluded</Badge>}
-          </div>
-          <div className="muted small">
-            Reference {card.ref} · Item ID {card.itemId}
           </div>
         </div>
       </div>
@@ -152,157 +160,177 @@ export function PlayerDrawer({ card, onClose }: { card: ClubCardDto | null; onCl
         </button>
       </div>
 
-      <h3 className="detail-h">Face attributes</h3>
-      <div className="face-grid">
-        {card.face.map((f) => (
-          <div key={f.label} className="face-cell">
-            <span className="face-cell-v">{f.value}</span>
-            <span className="face-cell-l">{f.label}</span>
-          </div>
-        ))}
-      </div>
-      <MetadataPanel m={card.metadata} />
-
-      <h3 className="detail-h">Positional suitability</h3>
-      <p className="muted small">
-        Heuristic scores from this app's model (selected tactical profile and scoring mode), not
-        in-game values.
-      </p>
-      <ul className="bars" aria-label="Positional scores">
-        {scores.map((s) => (
-          <li key={s.position} className="bar-row">
-            <span className="bar-label">{s.position}</span>
-            <span className="bar-track" aria-hidden="true">
-              <span
-                className="bar-fill bar-green"
-                style={{ width: `${String((s.score / maxScore) * 100)}%` }}
-              />
-            </span>
-            <span className="bar-value">{fmt1(s.score)}</span>
-          </li>
-        ))}
-      </ul>
-      {card.bestScore?.breakdown && (
-        <>
-          <h4 className="detail-h small">How the {card.bestScore.position} score is built</h4>
-          <ScoreBreakdown b={card.bestScore.breakdown} />
-        </>
-      )}
-      {card.chemistryStyle && (
-        <>
-          <h4 className="detail-h small">
-            Chemistry style <Badge tone="warn">experimental</Badge>
-          </h4>
-          <p className="small">
-            Equipped:{" "}
-            <strong>
-              {card.chemistryStyle.name ??
-                (card.chemistryStyle.id === null
-                  ? "none recorded"
-                  : `unknown style #${String(card.chemistryStyle.id)}`)}
-            </strong>
-            . {card.chemistryStyle.scorable ? "" : card.chemistryStyle.reason}
-          </p>
-          {card.bestScore?.chemistryLevels && (
-            <table className="mini-table" aria-label="Score by individual chemistry">
-              <thead>
-                <tr>
-                  <th scope="col">{card.bestScore.position} at chemistry</th>
-                  {card.bestScore.chemistryLevels.map((_, k) => (
-                    <th key={k} scope="col">
-                      {k}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <th scope="row">Score</th>
-                  {card.bestScore.chemistryLevels.map((v, k) => (
-                    <td key={k} className="num">
-                      {fmt1(v)}
-                    </td>
-                  ))}
-                </tr>
-              </tbody>
-            </table>
-          )}
-          <p className="muted small">
-            Used only by the chemistry-adjusted objective. Boosts come from a provider table, not
-            verified in-game; a card without checked detailed attributes gets none.
-          </p>
-          {card.chemistryStyle.scorable ? (
-            <PlayerStyleRecommendations key={card.itemId} card={card} />
-          ) : (
-            <p className="muted small">
-              No style recommendations: they need checked, unmodified detailed attributes.
-            </p>
-          )}
-        </>
-      )}
-
-      <h3 className="detail-h">PlayStyles and Roles</h3>
-      <Codes title="PlayStyles" codes={card.playStyles} />
-      <Codes title="PlayStyles+" codes={card.playStylesPlus} />
-      <Codes title="Roles+" codes={card.rolesPlus} />
-      <Codes title="Roles++" codes={card.rolesPlusPlus} />
-      <p className="muted small">
-        Codes without a verified mapping are shown as raw codes, never guessed.
-      </p>
-
-      <h3 className="detail-h">Chemistry</h3>
-      <dl className="kv">
-        <dt>Club</dt>
-        <dd>{affiliationText(card.metadata.club.name, card.clubId)}</dd>
-        <dt>League</dt>
-        <dd>{affiliationText(card.metadata.league.name, card.leagueId)}</dd>
-        <dt>Nation</dt>
-        <dd>{affiliationText(card.metadata.nation.name, card.nationId)}</dd>
-      </dl>
-      <label className="field">
-        <span>Declared classification</span>
-        <select
-          value={
-            card.classification === "unknown" || card.classification === "custom-boost"
-              ? ""
-              : card.classification
-          }
-          onChange={(e) => {
-            declare(e.target.value as DeclaredClassification | "");
-          }}
-          disabled={busy}
-        >
-          {DECLARABLE.map((v) => (
-            <option key={v} value={v}>
-              {v === "" ? "Not declared (chemistry provisional)" : CLASSIFICATION_LABEL[v]}
-            </option>
+      <section className="detail-section" aria-labelledby={`${String(id)}-ov`}>
+        <h3 id={`${String(id)}-ov`} className="detail-h">
+          Overview
+        </h3>
+        <MetaFacts m={card.metadata} />
+        <h4 className="detail-sub">Positional suitability</h4>
+        <p className="muted small">
+          How well this card suits each position under this app&apos;s scoring model (0–100, higher
+          is a better fit), for the selected playing style. Not an in-game rating.
+        </p>
+        <ul className="bars" aria-label="Positional scores">
+          {scores.map((s) => (
+            <li key={s.position} className="bar-row">
+              <span className="bar-label">{s.position}</span>
+              <span className="bar-track" aria-hidden="true">
+                <span
+                  className="bar-fill bar-green"
+                  style={{ width: `${String((s.score / maxScore) * 100)}%` }}
+                />
+              </span>
+              <span className="bar-value">{fmt1(s.score)}</span>
+            </li>
           ))}
-        </select>
-      </label>
-      <p className="muted small">
-        Declare Icon, Hero or Hall of FUT only after checking the card in-game. It is never inferred
-        from card codes.
-      </p>
+        </ul>
+        {card.bestScore?.breakdown && (
+          <>
+            <h4 className="detail-sub">How the {card.bestScore.position} score is built</h4>
+            <ScoreBreakdown b={card.bestScore.breakdown} />
+          </>
+        )}
+      </section>
 
-      <h3 className="detail-h">Other details</h3>
-      <dl className="kv">
-        <dt>Loan</dt>
-        <dd>
-          {card.loan
-            ? card.loan.matchesRemaining !== null
-              ? `${String(card.loan.matchesRemaining)} matches left`
-              : card.loan.expiresAt !== null
-                ? `Expires ${new Date(card.loan.expiresAt).toLocaleString()}`
-                : "Loan (terms unknown)"
-            : "Not a loan"}
-        </dd>
-        <dt>Skill moves code</dt>
-        <dd>{card.skillMovesCode === null ? "Unknown" : `Code ${String(card.skillMovesCode)}`}</dd>
-        <dt>Weak foot code</dt>
-        <dd>{card.weakFootCode === null ? "Unknown" : `Code ${String(card.weakFootCode)}`}</dd>
-        <dt>Metadata coverage</dt>
-        <dd>{pct(card.coverage)} of scoring components have data</dd>
-      </dl>
+      <section className="detail-section" aria-labelledby={`${String(id)}-at`}>
+        <h3 id={`${String(id)}-at`} className="detail-h">
+          Attributes
+        </h3>
+        <div className="face-grid">
+          {card.face.map((f) => (
+            <div key={f.label} className="face-cell">
+              <span className="face-cell-v">{f.value}</span>
+              <span className="face-cell-l">{f.label}</span>
+            </div>
+          ))}
+        </div>
+        <DetailedAttributes m={card.metadata} />
+      </section>
+
+      <section className="detail-section" aria-labelledby={`${String(id)}-ps`}>
+        <h3 id={`${String(id)}-ps`} className="detail-h">
+          PlayStyles and roles
+        </h3>
+        <NamedPlayStyles m={card.metadata} />
+        <Roles m={card.metadata} />
+      </section>
+
+      <section className="detail-section" aria-labelledby={`${String(id)}-ch`}>
+        <h3 id={`${String(id)}-ch`} className="detail-h">
+          Chemistry
+        </h3>
+        <label className="field">
+          <span>Declared classification</span>
+          <select
+            value={
+              card.classification === "unknown" || card.classification === "custom-boost"
+                ? ""
+                : card.classification
+            }
+            onChange={(e) => {
+              declare(e.target.value as DeclaredClassification | "");
+            }}
+            disabled={busy}
+          >
+            {DECLARABLE.map((v) => (
+              <option key={v} value={v}>
+                {v === "" ? "Not declared (chemistry provisional)" : CLASSIFICATION_LABEL[v]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="muted small">
+          Declare Icon, Hero or Hall of FUT only after checking the card in-game. It is never
+          inferred from card codes or provider data.
+        </p>
+        {card.chemistryStyle && (
+          <>
+            <h4 className="detail-sub">
+              Chemistry style <Badge tone="warn">experimental</Badge>
+            </h4>
+            <p className="small">
+              Equipped:{" "}
+              <strong>
+                {card.chemistryStyle.name ??
+                  (card.chemistryStyle.id === null
+                    ? "none recorded"
+                    : `unknown style #${String(card.chemistryStyle.id)}`)}
+              </strong>
+              . {card.chemistryStyle.scorable ? "" : card.chemistryStyle.reason}
+            </p>
+            {card.bestScore?.chemistryLevels && (
+              <table className="mini-table" aria-label="Score by individual chemistry">
+                <thead>
+                  <tr>
+                    <th scope="col">{card.bestScore.position} at chemistry</th>
+                    {card.bestScore.chemistryLevels.map((_, k) => (
+                      <th key={k} scope="col">
+                        {k}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Score</th>
+                    {card.bestScore.chemistryLevels.map((v, k) => (
+                      <td key={k} className="num">
+                        {fmt1(v)}
+                      </td>
+                    ))}
+                  </tr>
+                </tbody>
+              </table>
+            )}
+            <p className="muted small">
+              Used only by the experimental chemistry-adjusted goal. Boosts come from a provider
+              table, not verified in-game; a card without checked detailed attributes gets none.
+            </p>
+            {card.chemistryStyle.scorable ? (
+              <PlayerStyleRecommendations key={card.itemId} card={card} />
+            ) : (
+              <p className="muted small">
+                No style recommendations: they need checked, unmodified detailed attributes.
+              </p>
+            )}
+          </>
+        )}
+      </section>
+
+      <details className="detail-section tech-details">
+        <summary>Technical and evidence details</summary>
+        <dl className="kv">
+          <dt>Reference</dt>
+          <dd>
+            {card.ref} · item ID {card.itemId}
+          </dd>
+          <dt>Loan</dt>
+          <dd>
+            {card.loan
+              ? card.loan.matchesRemaining !== null
+                ? `${String(card.loan.matchesRemaining)} matches left`
+                : card.loan.expiresAt !== null
+                  ? `Expires ${new Date(card.loan.expiresAt).toLocaleString()}`
+                  : "Loan (terms unknown)"
+              : "Not a loan"}
+          </dd>
+          <dt>Scoring data</dt>
+          <dd>{pct(card.coverage)} of scoring components have data</dd>
+          <dt>Skill moves / weak foot codes</dt>
+          <dd>
+            {card.skillMovesCode ?? "unknown"} / {card.weakFootCode ?? "unknown"}
+          </dd>
+        </dl>
+        <MetaEvidence m={card.metadata} />
+        <h4 className="detail-sub">Codes on your card</h4>
+        <Codes title="PlayStyles" codes={card.playStyles} />
+        <Codes title="PlayStyles+" codes={card.playStylesPlus} />
+        <Codes title="Roles+" codes={card.rolesPlus} />
+        <Codes title="Roles++" codes={card.rolesPlusPlus} />
+        <p className="muted small">
+          Codes without a verified mapping are shown as raw codes, never guessed.
+        </p>
+      </details>
     </Drawer>
   );
 }

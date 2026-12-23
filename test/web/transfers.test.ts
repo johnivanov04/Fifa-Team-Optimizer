@@ -63,7 +63,7 @@ describe("transfer requests", () => {
       /none listed \(scored without boosts\)/,
     );
     expect(styleBasisText({ basis: "hypothetical", styleId: 3, styleName: "Striker Kit" })).toMatch(
-      /hypothetical; consumable not in the budget/,
+      /^Striker Kit \(hypothetical\)$/,
     );
   });
 

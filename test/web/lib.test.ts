@@ -273,6 +273,8 @@ describe("optimizer requests", () => {
     ],
     classifications: {},
     budgets: { quick: 3000, standard: 10000, thorough: 30000 },
+    checklistHidden: false,
+    transferSettings: null,
   };
 
   it("uses the specified defaults", () => {

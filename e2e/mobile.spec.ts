@@ -7,7 +7,7 @@ import { importClub, SMALL_CLUB } from "./helpers.js";
 
 test("mobile layout works end to end without horizontal scrolling", async ({ page }) => {
   await importClub(page, SMALL_CLUB, 60);
-  for (const hash of ["overview", "club", "optimizer", "squads"]) {
+  for (const hash of ["overview", "club", "optimizer", "transfers", "squads"]) {
     await page.goto(`/#/${hash}`);
     await page.waitForLoadState("networkidle");
     const [scroll, width] = await page.evaluate(() => [
@@ -16,7 +16,7 @@ test("mobile layout works end to end without horizontal scrolling", async ({ pag
     ]);
     expect(scroll, hash).toBeLessThanOrEqual(width);
   }
-  await page.getByRole("link", { name: "Lineup Optimizer" }).click();
+  await page.getByRole("link", { name: "Squad Builder" }).click();
   await page.getByRole("button", { name: "Generate XI" }).click();
   await expect(page.locator(".pitch .mini")).toHaveCount(11, { timeout: 30_000 });
   const box = await page.locator(".pitch").boundingBox();
@@ -36,4 +36,28 @@ test("mobile layout works end to end without horizontal scrolling", async ({ pag
       ).toBe(false);
   await page.locator(".pitch .mini").nth(10).click();
   await expect(page.getByRole("dialog").getByText("Why this player")).toBeVisible();
+});
+
+test("phone: short navigation labels, collapsed filters, results before settings", async ({
+  page,
+}) => {
+  await page.goto("/#/club");
+  const nav = page.getByRole("navigation").first();
+  // Short visible labels; the full names stay the accessible names.
+  await expect(nav.getByRole("link", { name: "Squad Builder" })).toContainText("Squad");
+  await expect(nav.getByRole("link", { name: "Squad Builder" })).toBeVisible();
+  // Filters are collapsed until asked for.
+  await expect(page.getByRole("combobox", { name: /^League/ })).toBeHidden();
+  await page.locator("summary").filter({ hasText: "Filters" }).click();
+  await expect(page.getByRole("combobox", { name: /^League/ })).toBeVisible();
+
+  await nav.getByRole("link", { name: "Squad Builder" }).click();
+  await page.getByRole("button", { name: "Generate XI" }).click();
+  await expect(page.locator(".pitch .mini")).toHaveCount(11, { timeout: 30_000 });
+  const result = await page.getByRole("heading", { name: "Recommended XI" }).boundingBox();
+  const settings = await page.getByRole("heading", { name: "Settings", exact: true }).boundingBox();
+  expect(result?.y ?? 9999).toBeLessThan(settings?.y ?? 0);
+  await page.getByRole("button", { name: "Edit settings" }).click();
+  await expect(page.getByRole("combobox", { name: /^Formation/ })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeInViewport();
 });

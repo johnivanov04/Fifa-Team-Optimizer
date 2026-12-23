@@ -5,7 +5,7 @@
  * optimization, and keyboard access.
  */
 import { expect, test } from "@playwright/test";
-import { guard, importClub, LARGE_CLUB, SMALL_CLUB } from "./helpers.js";
+import { guard, importClub, LARGE_CLUB, SMALL_CLUB, advanced, expand } from "./helpers.js";
 
 test("load club, configure, generate, inspect, save and reopen", async ({ page, baseURL }) => {
   const problems = guard(page, baseURL ?? "");
@@ -21,12 +21,9 @@ test("load club, configure, generate, inspect, save and reopen", async ({ page, 
   await page.getByRole("button", { name: "Build my best XI" }).click();
   await expect(page).toHaveURL(/#\/optimizer/);
   await expect(page.getByRole("combobox", { name: /^Formation/ })).toHaveValue("4-3-3");
-  await expect(page.getByRole("radio", { name: "Balanced" })).toHaveAttribute(
-    "aria-checked",
-    "true",
-  );
+  await expect(page.getByRole("combobox", { name: /^Goal/ })).toHaveValue("balanced");
+  await advanced(page);
   await expect(page.getByRole("radio", { name: /Quick/ })).toHaveAttribute("aria-checked", "true");
-  await page.getByText("Advanced", { exact: true }).click();
   await page.getByLabel("Number of lineups").fill("2");
   // Two lineups are asserted below, so give the search enough time to find
   // both on a slow machine: within the 3 s Quick budget that depends on CPU speed.
@@ -40,7 +37,9 @@ test("load club, configure, generate, inspect, save and reopen", async ({ page, 
   await expect(page.locator(".pitch .mini")).toHaveCount(11);
   await expect(page.getByRole("tab")).toHaveCount(2);
   await expect(page.getByText("Provisional chemistry").first()).toBeVisible();
-  await expect(page.getByText("Heuristic suitability").first()).toBeVisible();
+  // Scores are labelled as this app's estimates, in the technical details.
+  await expand(page, "Technical details");
+  await expect(page.getByText(/not in-game ratings/).first()).toBeVisible();
   const chemistry = await page
     .locator(".stat", { hasText: "Chemistry" })
     .locator(".stat-value")
@@ -64,7 +63,7 @@ test("load club, configure, generate, inspect, save and reopen", async ({ page, 
   await expect(page.getByText("Saved “E2E Weekend XI”.")).toBeVisible();
 
   // Reopen
-  await page.getByRole("link", { name: "Saved Squads" }).click();
+  await page.getByRole("link", { name: "Saved", exact: true }).click();
   await page.getByRole("button", { name: /E2E Weekend XI/ }).click();
   await expect(page.getByRole("heading", { name: "E2E Weekend XI" })).toBeVisible();
   await expect(page.locator(".pitch .mini")).toHaveCount(11);
@@ -82,7 +81,7 @@ test("club filters, search, details and lock/exclude", async ({ page }) => {
   await page.getByRole("searchbox", { name: "Search" }).fill("#000011");
   await expect(page.locator(".pcard")).toHaveCount(1);
   await page.getByRole("searchbox", { name: "Search" }).fill("");
-  await page.locator("summary", { hasText: "Filters" }).click();
+  await expand(page, "Filters");
   await page.getByLabel("Loans").selectOption("yes");
   await expect(page.locator(".pcard")).toHaveCount(2);
   await page.getByRole("button", { name: "Clear filters" }).click();
@@ -92,7 +91,7 @@ test("club filters, search, details and lock/exclude", async ({ page }) => {
 
   await page.locator(".pcard").first().click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog.getByText("Face attributes")).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: "Attributes", exact: true })).toBeVisible();
   await expect(dialog.getByText("Name not verified").first()).toBeVisible();
   await dialog.getByRole("button", { name: "Exclude" }).click();
   await expect(dialog.getByRole("button", { name: "Include again" })).toBeVisible();
@@ -104,7 +103,7 @@ test("club filters, search, details and lock/exclude", async ({ page }) => {
 test("UI stays responsive during a long optimization, which can be cancelled", async ({ page }) => {
   await importClub(page, LARGE_CLUB, 1200);
   await page.goto("/#/optimizer");
-  await page.getByText("Advanced", { exact: true }).click();
+  await advanced(page);
   await page.getByLabel("Number of lineups").fill("5");
   await page.getByRole("radio", { name: "Custom" }).click();
   await page.getByLabel("Duration (seconds, 1–120)").fill("40");
@@ -129,7 +128,7 @@ test("UI stays responsive during a long optimization, which can be cancelled", a
   expect(Date.now() - started).toBeLessThan(5_000);
   await expect(page.locator(".nav-live")).toBeVisible();
 
-  await page.getByRole("link", { name: "Lineup Optimizer" }).click();
+  await page.getByRole("link", { name: "Squad Builder" }).click();
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByText(/^Stopped/)).toBeVisible({ timeout: 10_000 });
   // A cancelled run is never reported as optimal as a whole. Individual
@@ -156,10 +155,10 @@ test("keyboard navigation reaches every page and opens player details", async ({
   await page.goto("/#/overview");
   await page.keyboard.press("Tab");
   await expect(page.getByRole("link", { name: "Skip to content" })).toBeFocused();
-  for (const name of ["Overview", "My Club", "Lineup Optimizer", "Saved Squads"]) {
-    await page.getByRole("link", { name }).focus();
+  for (const name of ["Overview", "My Club", "Squad Builder", "Transfers", "Saved"]) {
+    await page.getByRole("link", { name, exact: true }).focus();
     await page.keyboard.press("Enter");
-    await expect(page.getByRole("heading", { level: 1, name })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name, exact: true })).toBeVisible();
   }
   await page.getByRole("link", { name: "My Club" }).focus();
   await page.keyboard.press("Enter");

@@ -8,7 +8,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { guard, importClub, SMALL_CLUB } from "./helpers.js";
+import { guard, importClub, SMALL_CLUB, advanced, experimental, expand } from "./helpers.js";
 
 const DATA = "test-results/e2e-data";
 const WIDTHS = [1920, 1440, 1280, 768, 390, 360] as const;
@@ -41,6 +41,7 @@ async function expectNoPageOverflow(page: Page, what: string): Promise<void> {
 }
 
 async function generate(page: Page): Promise<void> {
+  await advanced(page);
   await page.getByRole("radio", { name: /Quick/ }).click();
   await page.getByRole("button", { name: "Generate XI" }).click();
   await expect(page.getByText("Optimization finished.")).toBeVisible({ timeout: 60_000 });
@@ -75,7 +76,9 @@ test("optimizer results, comparisons and transfer plans never widen the page", a
   await page.goto("/#/optimizer");
 
   // Balanced result.
-  await page.getByRole("radio", { name: "Balanced", exact: true }).click();
+  await experimental(page);
+  await page.getByRole("radio", { name: "Standard goal" }).click();
+  await page.getByRole("combobox", { name: /^Goal/ }).selectOption("balanced");
   await generate(page);
   await expectNoPageOverflow(page, "balanced result");
 
@@ -99,7 +102,9 @@ test("optimizer results, comparisons and transfer plans never widen the page", a
   await page.keyboard.press("Escape");
 
   // Comparisons: scoring modes (cross-evaluation) and chemistry vs quality.
-  await page.getByRole("radio", { name: "Balanced", exact: true }).click();
+  await experimental(page);
+  await page.getByRole("radio", { name: "Standard goal" }).click();
+  await page.getByRole("combobox", { name: /^Goal/ }).selectOption("balanced");
   await page.getByRole("radio", { name: "Scoring modes" }).click();
   await page.getByRole("button", { name: /Run comparison/ }).click();
   await expect(page.getByRole("region", { name: "Cross-evaluation of scoring modes" })).toBeVisible(
@@ -120,6 +125,7 @@ test("optimizer results, comparisons and transfer plans never widen the page", a
   await regen.click();
   await expect(page.getByRole("note", { name: "Demonstration data" })).toBeVisible();
   await page.getByLabel("Coins available").fill("150,000");
+  await expand(page, "Lineup and search settings");
   await page.getByLabel("Search time (whole plan)").selectOption("10000");
   await page.getByRole("button", { name: "Find purchase plan" }).click();
   await expect(page.getByRole("heading", { name: "Purchase plan" })).toBeVisible({

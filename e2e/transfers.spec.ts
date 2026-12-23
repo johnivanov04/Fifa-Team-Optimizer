@@ -7,7 +7,7 @@
  * Synthetic club and synthetic demonstration market only.
  */
 import { expect, test, type Page } from "@playwright/test";
-import { guard, importClub, SMALL_CLUB } from "./helpers.js";
+import { guard, importClub, SMALL_CLUB, expand } from "./helpers.js";
 
 async function ensureClub(page: Page): Promise<void> {
   await page.goto("/#/club");
@@ -40,6 +40,7 @@ test("a transfer plan from the demonstration market is labelled and hypothetical
 
   await page.getByLabel("Coins available").fill("200k");
   await page.getByLabel("Price safety buffer").selectOption("10");
+  await expand(page, "Lineup and search settings");
   await page.getByLabel("Search time (whole plan)").selectOption("60000");
   await page.getByRole("button", { name: "Find purchase plan" }).click();
 
@@ -51,6 +52,9 @@ test("a transfer plan from the demonstration market is labelled and hypothetical
   await expect(
     page.getByText(/^(Proven optimal within the supplied candidates|Feasible, not proven optimal)/),
   ).toBeVisible();
+  await expand(page, "Assumptions and data quality");
+  await expand(page, "Search details");
+  await expand(page, "Price sensitivity");
   await expect(page.getByText(/Independent checks: all \d+ passed/)).toBeVisible();
   await expect(page.getByLabel("Proof status")).toContainText(/Objective (not )?proven best/);
   await expect(page.getByText(/Safety buffer 10%/)).toBeVisible();
@@ -81,6 +85,7 @@ test("a transfer plan from the demonstration market is labelled and hypothetical
 
   await page.getByLabel("Name", { exact: true }).fill("E2E plan");
   await page.getByRole("button", { name: "Save plan" }).click();
+  await expand(page, /Saved transfer plans/);
   await expect(page.getByRole("button", { name: "E2E plan", exact: true })).toBeVisible();
 
   // The club is unchanged.
@@ -90,6 +95,7 @@ test("a transfer plan from the demonstration market is labelled and hypothetical
 
   // Clean up the saved plan.
   await page.getByRole("link", { name: "Transfers" }).first().click();
+  await expand(page, /Saved transfer plans/);
   await page.getByRole("button", { name: "Delete E2E plan" }).click();
   await expect(page.getByRole("button", { name: "E2E plan", exact: true })).toHaveCount(0);
   expect(problems).toEqual([]);

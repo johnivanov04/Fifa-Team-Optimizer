@@ -5,7 +5,7 @@
  * squad, persistence across reloads, presets, comparison and pitch fit.
  */
 import { expect, test, type Page } from "@playwright/test";
-import { importClub, SMALL_CLUB } from "./helpers.js";
+import { SMALL_CLUB, advanced, importClub } from "./helpers.js";
 
 test.describe.configure({ mode: "serial" });
 
@@ -36,6 +36,7 @@ const labels = (page: Page) => page.locator(".lineup .labels");
  * machine is fast and gives a 16× margin when it is not.
  */
 async function generateProvenXi(page: Page): Promise<void> {
+  await advanced(page);
   await page.getByRole("radio", { name: /Thorough/ }).click();
   await page.getByRole("button", { name: "Generate XI" }).click();
   // Wait for this job, not for the previous test's result (the page reopens it).
@@ -88,7 +89,7 @@ test("edit the XI from the pitch, with honest labels, undo and restore", async (
   await expect(dialog.getByText("No allowed replacements")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.locator(".pitch .mini", { has: page.locator(".mini-lock") })).toHaveCount(1);
-  await page.getByText("Advanced", { exact: true }).click();
+  await advanced(page);
   await expect(page.locator("fieldset", { hasText: "Slot locks for 4-3-3" })).toContainText("LW:");
   dialog = await openSlot(page, "LW");
   await dialog.getByRole("button", { name: "Unlock LW" }).click();
@@ -136,7 +137,7 @@ test("save an edited squad, reopen it, and keep edits across reloads", async ({ 
   await page.getByLabel("Save this XI as").fill("E2E edited XI");
   await page.getByRole("button", { name: "Save squad" }).click();
   await expect(page.getByText("Saved “E2E edited XI” (edited by hand).")).toBeVisible();
-  await page.getByRole("link", { name: "Saved Squads" }).click();
+  await page.getByRole("link", { name: "Saved", exact: true }).click();
   const row = page.locator(".squad", { hasText: "E2E edited XI" });
   await expect(row.getByText("Edited by hand")).toBeVisible();
   await row.getByRole("button", { name: /E2E edited XI/ }).click();
@@ -150,19 +151,24 @@ test("save an edited squad, reopen it, and keep edits across reloads", async ({ 
   await expect(page.locator(".hero-xi .pitch .mini")).toHaveCount(11);
 });
 
-test("presets update the settings; comparison explains the trade-off", async ({ page }) => {
+test("goal, playing style and chemistry settings; comparison explains the trade-off", async ({
+  page,
+}) => {
   await page.goto("/#/optimizer");
-  await page.getByRole("button", { name: "Best full-chemistry XI" }).click();
-  await expect(page.getByRole("button", { name: "Best full-chemistry XI" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await page.getByText("Advanced", { exact: true }).click();
-  await expect(page.getByLabel("Minimum chemistry (0–33)")).toHaveValue("33");
-  await page.getByRole("button", { name: "Counterattacking XI" }).click();
-  await expect(page.getByLabel("Tactical profile")).toHaveValue("counter");
-  await expect(page.getByLabel("Minimum chemistry (0–33)")).toHaveValue("0");
-  await page.getByRole("button", { name: "Best balanced XI" }).click();
+  const minChem = page.getByLabel("Minimum team chemistry");
+  await minChem.fill("33");
+  await expect(minChem).toHaveValue("33");
+  await page.getByLabel("Playing style").selectOption("counter");
+  await expect(page.getByText(/Favours pace and dribbling/)).toBeVisible();
+  await page.getByRole("combobox", { name: /^Goal/ }).selectOption("quality");
+  await advanced(page);
+  await expect(page.getByLabel(/Chemistry weight/)).toBeDisabled();
+  // Reset restores the application defaults.
+  await page.getByRole("button", { name: "Reset" }).click();
+  await expect(page.getByRole("combobox", { name: /^Goal/ })).toHaveValue("balanced");
+  await expect(page.getByLabel("Playing style")).toHaveValue("balanced");
+  await expect(minChem).toHaveValue("0");
+  await expect(page.getByLabel(/Chemistry weight/)).toHaveValue("5");
 
   await page.getByRole("button", { name: /Run comparison/ }).click();
   await expect(page.getByText("Comparing…")).toBeVisible();
@@ -201,7 +207,7 @@ test("changing locks or exclusions flags the lineup as out of date with current 
   page,
 }) => {
   await page.goto("/#/optimizer");
-  await page.getByRole("button", { name: "Best balanced XI" }).click();
+  await page.getByRole("button", { name: "Reset" }).click();
   await generateProvenXi(page);
   const banner = page.getByText("This lineup no longer matches your current settings");
   await expect(banner).toHaveCount(0);

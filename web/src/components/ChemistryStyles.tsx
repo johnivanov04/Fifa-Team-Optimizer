@@ -15,6 +15,7 @@ import type {
 } from "../types.js";
 import { displayName } from "./PlayerCard.js";
 import { Badge, ChemPips } from "./ui.js";
+import { attributeName } from "../lib/labels.js";
 
 const signed = (n: number) => `${n > 0 ? "+" : n < 0 ? "−" : "±"}${fmt2(Math.abs(n))}`;
 const styleName = (name: string | null, id: number | null) =>
@@ -179,9 +180,9 @@ export function StyleOptions({ rec, title }: { rec: StyleRecommendationDto; titl
                           <li
                             key={b.attribute}
                             className="chip chip-inferred"
-                            title={`${b.attribute}: ${String(b.base)} + ${String(b.boost)} → ${String(b.boosted)} (cap 99); ${b.weight.toFixed(3)} points per attribute point`}
+                            title={`${attributeName(b.attribute)}: ${String(b.base)} + ${String(b.boost)} → ${String(b.boosted)} (cap 99); ${b.weight.toFixed(3)} points per attribute point`}
                           >
-                            {b.attribute.replace(/_/g, " ")} +{b.applied}
+                            {attributeName(b.attribute)} +{b.applied}
                             {b.applied < b.boost && " (capped)"} → {fmt2(b.points)}
                           </li>
                         ))}
