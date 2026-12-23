@@ -12,9 +12,16 @@
  *
  * Every rule is modelled exactly (two-sided), so the model's chemistry equals the
  * Phase 3 engine's for every feasible point; results are re-verified anyway.
+ *
+ * Transfers (Phase 7A) need no new variables: y[c] = Σ_g x[c,g] already says
+ * whether card c starts, so  Σ_market price[c]·y[c] ≤ budget  and
+ * Σ_market y[c] ≤ maxPurchases  are exact. With `spendFloor`, the objective
+ * expression becomes a constraint (≥ floor) and the model minimizes
+ * 12·coins + purchases instead (whole coins, at most 11 purchases: exactly
+ * lexicographic).
  */
 import * as highsModule from "highs";
-import type { CompiledProblem, SearchSolution } from "./search.js";
+import type { CompiledProblem, SearchSolution, TransferBudget } from "./search.js";
 import { assignmentValue } from "./search.js";
 
 type Loader = (typeof highsModule)["default"]["default"];
@@ -48,6 +55,10 @@ export interface HighsSolveOptions {
   readonly forbidden: readonly ReadonlySet<number>[];
   readonly minDifferent: number;
   readonly deadline: number;
+  /** Transfers: spend limits on market cards. */
+  readonly budget?: TransferBudget;
+  /** Transfers, second pass: objective ≥ spendFloor, minimize spend (see the header). */
+  readonly spendFloor?: number;
   readonly initial?: SearchSolution | null;
   readonly signal?: AbortSignal;
   readonly shouldStop?: () => boolean;
@@ -131,7 +142,14 @@ export interface BuiltModel {
 
 export type ModelOptions = Pick<
   HighsSolveOptions,
-  "wc" | "minChemistry" | "lockedCards" | "positionLocks" | "forbidden" | "minDifferent"
+  | "wc"
+  | "minChemistry"
+  | "lockedCards"
+  | "positionLocks"
+  | "forbidden"
+  | "minDifferent"
+  | "budget"
+  | "spendFloor"
 >;
 
 export function buildHighsModel(
@@ -224,6 +242,20 @@ export function buildHighsModel(
     );
   // Locked cards (any slot).
   for (const ci of o.lockedCards) addRow(yOf(ci), 1, 1);
+  // Transfers: budget and purchase limit over market cards (y = Σ_g x).
+  const marketCards = cardsInModel.filter((ci) => p.cards[ci]?.market === true);
+  if (o.budget && marketCards.length > 0) {
+    addRow(
+      marketCards.flatMap((ci) => yOf(ci, p.cards[ci]?.cost ?? 0)),
+      -INF,
+      o.budget.coins,
+    );
+    addRow(
+      marketCards.flatMap((ci) => yOf(ci)),
+      -INF,
+      o.budget.maxPurchases,
+    );
+  }
   // Diversity / no-good cuts.
   for (const f of o.forbidden) {
     addRow(
@@ -443,6 +475,19 @@ export function buildHighsModel(
     }
   }
 
+  // Transfers, second pass: keep the objective at or above the floor and
+  // minimize spend instead (maximize its negative).
+  if (o.spendFloor !== undefined) {
+    addRow(
+      cost.flatMap((v, j): [number, number][] => (v === 0 ? [] : [[j, v]])),
+      o.spendFloor,
+      INF,
+    );
+    cost.fill(0);
+    for (const ci of marketCards)
+      for (const x of xCols.get(ci) ?? []) cost[x.col] = -(12 * (p.cards[ci]?.cost ?? 0) + 1);
+  }
+
   // --- assemble (CSR) ---------------------------------------------------------------
   const starts: number[] = [0];
   const indices: number[] = [];
@@ -585,7 +630,8 @@ export function solveWithHighs(
         best,
         termination,
         proven: status === st.optimal,
-        upperBound: Number.isFinite(dual) ? dual : null,
+        // In the spend pass the dual bound is about spend, not the lineup objective.
+        upperBound: o.spendFloor === undefined && Number.isFinite(dual) ? dual : null,
         infeasible: false,
         nodes,
         buildMs,

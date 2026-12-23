@@ -225,9 +225,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
-/** Hash routing: #/overview, #/club, #/optimizer, #/squads. */
-export type Page = "overview" | "club" | "optimizer" | "squads";
-const PAGES: readonly Page[] = ["overview", "club", "optimizer", "squads"];
+/** Hash routing: #/overview, #/club, #/optimizer, #/transfers, #/squads. */
+export type Page = "overview" | "club" | "optimizer" | "transfers" | "squads";
+const PAGES: readonly Page[] = ["overview", "club", "optimizer", "transfers", "squads"];
 
 export function useRoute(): [Page, (p: Page) => void] {
   const read = (): Page => {

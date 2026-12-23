@@ -6,12 +6,17 @@
  * bonus for that group) plus the pure positional optimum. Each seed is
  * improved by single-card replacements and two-slot swaps until no move
  * improves the objective.
+ *
+ * Transfers: a lineup over the budget (coins or purchases) is never returned;
+ * while climbing, overspending is penalized, and one seed uses owned cards only.
  */
 import {
   assignmentValue,
   maxAssignmentWithRows,
+  spendOf,
   type CompiledProblem,
   type SearchSolution,
+  type TransferBudget,
 } from "./search.js";
 
 export interface HeuristicConstraints {
@@ -22,10 +27,21 @@ export interface HeuristicConstraints {
   readonly forbidden: readonly ReadonlySet<number>[];
   readonly minDifferent: number;
   readonly deadline: number;
+  readonly budget?: TransferBudget;
 }
 
 export function localSearch(p: CompiledProblem, c: HeuristicConstraints): SearchSolution | null {
   const n = p.slots.length;
+  const budget = c.budget;
+  /** Coins and purchases over the budget (0 when within it). */
+  const overspend = (a: readonly number[]): number => {
+    if (!budget) return 0;
+    const s = spendOf(p, a);
+    return (
+      Math.max(0, s.coins - budget.coins) / Math.max(1, budget.coins) +
+      Math.max(0, s.purchases - budget.maxPurchases)
+    );
+  };
   const evaluate = (a: readonly number[]): SearchSolution | null => {
     if (a.some((ci) => ci < 0)) return null;
     if (new Set(a).size !== n) return null;
@@ -33,6 +49,7 @@ export function localSearch(p: CompiledProblem, c: HeuristicConstraints): Search
     for (const [si, ci] of c.positionLocks) if (a[si] !== ci) return null;
     for (const ci of c.lockedCards) if (!a.includes(ci)) return null;
     if (c.forbidden.some((f) => a.filter((ci) => !f.has(ci)).length < c.minDifferent)) return null;
+    if (overspend(a) > 0) return null;
     const v = assignmentValue(p, a, c.wc);
     if (v.chemistry < c.minChemistry || Number.isNaN(v.scoreSum)) return null;
     return { assignment: [...a], ...v };
@@ -44,7 +61,7 @@ export function localSearch(p: CompiledProblem, c: HeuristicConstraints): Search
     const v = assignmentValue(p, a, c.wc);
     if (Number.isNaN(v.scoreSum)) return -Infinity;
     const shortfall = Math.max(0, c.minChemistry - v.chemistry);
-    return v.objective - 100 * shortfall;
+    return v.objective - 100 * shortfall - 1000 * overspend(a);
   };
 
   // Seeds, most promising first: the positional optimum, then one lineup built
@@ -66,6 +83,8 @@ export function localSearch(p: CompiledProblem, c: HeuristicConstraints): Search
     maxAssignmentWithRows(rows, (si, ci) => (p.score[ci]?.[si] ?? NaN) + bonus(ci));
   const seedMakers: (() => number[] | null)[] = [
     () => seedFor(() => 0),
+    // Transfers: the owned cards alone (spends nothing, so always within budget).
+    ...(budget ? [() => seedFor((ci) => (p.cards[ci]?.market === true ? -1000 : 0))] : []),
     ...groups.map((g) => () => seedFor((ci) => (p.cards[ci]?.[g.key] === g.id ? 50 : 0))),
   ];
 

@@ -11,7 +11,19 @@ import { loadHighs, type HighsInstance } from "../optimizer/highs.js";
 import { optimizeLineups } from "../optimizer/optimize.js";
 import { withDetailedReference } from "../scoring/faceModel.js";
 import { getScoringProfile } from "../scoring/profiles.js";
-import type { FromWorker, ToWorker, WorkerData } from "./workerProtocol.js";
+import {
+  runTransferPlan,
+  transferFrontier,
+  type TransferConfig,
+  type TransferStage,
+} from "../transfers/plan.js";
+import type { FromWorker, ToWorker, TransferStageProgress, WorkerData } from "./workerProtocol.js";
+
+const STAGE_LABEL: Record<TransferStage, string> = {
+  "owned-only": "Best owned-only XI",
+  maximize: "Best plan within the budget",
+  cheapest: "Cheapest way to reach it",
+};
 
 const port = parentPort;
 if (!port) throw new Error("worker.ts must run in a worker thread");
@@ -67,8 +79,20 @@ port.on("message", (msg: ToWorker) => {
       input.scoringCards ? new Map(input.scoringCards) : undefined,
     );
     let lastProgress = 0;
-    const result = optimizeLineups({
-      cards,
+    let stage: TransferStageProgress | undefined;
+    const setStage = (next: TransferStageProgress) => {
+      stage = next;
+      lastProgress = Date.now();
+      send({
+        type: "progress",
+        jobId: msg.jobId,
+        formationId: formations[0]?.id ?? "",
+        nodes: 0,
+        incumbent: null,
+        stage,
+      });
+    };
+    const config: TransferConfig = {
       formations,
       scoringProfile: profile,
       scoreSource: mode,
@@ -85,7 +109,6 @@ port.on("message", (msg: ToWorker) => {
       strictChemistry: input.strictChemistry,
       nowEpochSeconds: input.nowEpochSeconds,
       ruleset: FC27_RULESET,
-      count: input.count,
       limits: { timeMs: input.timeLimitMs },
       ...(input.chemistryStyles
         ? { chemistryStyles: input.chemistryStyles, stylePolicy: input.stylePolicy ?? "equipped" }
@@ -104,9 +127,50 @@ port.on("message", (msg: ToWorker) => {
           formationId: p.formationId,
           nodes: p.nodes,
           incumbent: p.incumbent,
+          ...(stage ? { stage } : {}),
         });
       },
-    });
+    };
+    if (input.transfer) {
+      const t = input.transfer;
+      const tconfig: TransferConfig = { ...config, formations: formations.slice(0, 1) };
+      const common = {
+        config: tconfig,
+        owned: cards,
+        market: t.market,
+        priceBuffer: t.priceBuffer,
+      };
+      const result =
+        t.task === "plan"
+          ? runTransferPlan({
+              ...common,
+              budget: t.budget,
+              timeMs: input.timeLimitMs,
+              onStage: (s) => {
+                const order: TransferStage[] = ["owned-only", "maximize", "cheapest"];
+                setStage({ step: order.indexOf(s) + 1, steps: 3, label: STAGE_LABEL[s] });
+              },
+            })
+          : transferFrontier({
+              ...common,
+              budgets: t.frontierBudgets,
+              maxPurchases: t.budget.maxPurchases,
+              timeMs: input.timeLimitMs,
+              onStage: (i, n, s) => {
+                setStage({
+                  step: s === "owned-only" ? 0 : i + 1,
+                  steps: n,
+                  label:
+                    s === "owned-only"
+                      ? STAGE_LABEL[s]
+                      : `Budget ${(t.frontierBudgets[i] ?? 0).toLocaleString("en-US")}: ${STAGE_LABEL[s].toLowerCase()}`,
+                });
+              },
+            });
+      send({ type: "transfer-result", jobId: msg.jobId, result });
+      return;
+    }
+    const result = optimizeLineups({ ...config, cards, count: input.count });
     send({ type: "result", jobId: msg.jobId, result });
   } catch (err) {
     send({

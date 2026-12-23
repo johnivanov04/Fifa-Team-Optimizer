@@ -1827,7 +1827,7 @@ textarea:focus-visible {
     flex: 1;
   }
   .nav {
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 2px;
   }
   .nav-item {
@@ -1965,4 +1965,45 @@ section[aria-label="Reference metadata"] h4 {
 .mini-table th[scope="row"],
 .mini-table thead th:first-child {
   text-align: left;
+}
+
+/* Transfers (Phase 7A) */
+.demo-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  align-items: baseline;
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  border: 2px dashed var(--warn);
+  border-radius: var(--radius);
+  background: rgba(245, 165, 36, 0.12);
+}
+.demo-banner strong {
+  color: #ffd28a;
+  letter-spacing: 0.08em;
+}
+.transfer-stats {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin-bottom: 12px;
+}
+.job-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 8px 0;
+}
+.transfer-stats .stat-value {
+  font-size: 1.25rem;
+  white-space: nowrap;
+}
+.row-changed th,
+.row-changed td {
+  background: rgba(242, 193, 78, 0.06);
+}
+@media (max-width: 900px) {
+  .transfer-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }

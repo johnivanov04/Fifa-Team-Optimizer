@@ -3,7 +3,8 @@
  */
 import { z } from "zod";
 import { SCORING_MODES } from "../scoring/types.js";
-import { ClassificationSchema, MAX_BUDGET_MS, MIN_BUDGET_MS } from "./state.js";
+import { MARKET_PLATFORMS } from "../transfers/market.js";
+import { ClassificationSchema, MAX_BUDGET_MS, MAX_FRONTIER_MS, MIN_BUDGET_MS } from "./state.js";
 
 const itemId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const slotId = z.string().regex(/^[A-Z]{1,6}$/);
@@ -112,6 +113,53 @@ export const SaveSquadRequestSchema = z.strictObject({
     .regex(/^[\p{L}\p{N} _.,'()#+-]+$/u, "Use letters, numbers, spaces and simple punctuation."),
   resultId: id(JOB_ID),
   rank: z.number().int().min(1).max(10),
+});
+
+// --- transfers (Phase 7A) -----------------------------------------------------------
+
+const platform = z.enum(MARKET_PLATFORMS);
+const coins = z.number().int().min(0).max(100_000_000);
+
+export const TransferRequestSchema = z.strictObject({
+  snapshotId: id(SNAPSHOT_ID).nullable(),
+  formationId,
+  allowUnverified: z.boolean(),
+  profileId,
+  objective: ObjectiveSchema,
+  chemistryWeight: z.number().min(0).max(100),
+  scoringMode: z.enum(SCORING_MODES).default("baseline"),
+  stylePolicy: STYLE_POLICY.default("equipped"),
+  minChemistry: z.number().int().min(0).max(33),
+  includeActiveLoans: z.boolean(),
+  manager: ManagerSchema,
+  strictChemistry: z.boolean(),
+  /** Owned cards that must start / must not start (purchases are never locked). */
+  lockedItems: z.array(itemId).max(11),
+  excludedItems: z.array(itemId).max(5_000),
+  budget: coins,
+  maxPurchases: z.number().int().min(0).max(11),
+  platform,
+  maxPriceAgeHours: z
+    .number()
+    .min(1)
+    .max(24 * 365),
+  stalePolicy: z.enum(["flag", "exclude"]),
+  /** One plan, or the budget frontier (the default budgets plus this one): separate jobs. */
+  task: z.enum(["plan", "frontier"]).default("plan"),
+  /** Safety buffer on quoted prices, in percent (the budget counts the buffered price). */
+  priceBufferPct: z.union([z.literal(0), z.literal(5), z.literal(10), z.literal(20)]).default(0),
+  timeLimitMs: z.number().int().min(MIN_BUDGET_MS).max(MAX_FRONTIER_MS),
+});
+
+export const DemoMarketRequestSchema = z.strictObject({
+  snapshotId: id(SNAPSHOT_ID).nullable(),
+  platform,
+  size: z.number().int().min(10).max(2_000),
+});
+
+export const SaveTransferPlanRequestSchema = z.strictObject({
+  name: SaveSquadRequestSchema.shape.name,
+  jobId: id(JOB_ID),
 });
 
 export function formatZodError(err: z.ZodError): string[] {

@@ -18,6 +18,7 @@
 import { randomBytes } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import type { OptimizationResult } from "../optimizer/types.js";
+import type { FrontierRun, TransferRun } from "../transfers/plan.js";
 import type { JobProgressDto, JobState, WorkerStateDto } from "./api.js";
 import type { FromWorker, JobInput, ToWorker, WorkerData } from "./workerProtocol.js";
 
@@ -35,6 +36,8 @@ export interface JobRecord {
   terminateAt: number | null;
   progress: JobProgressDto | null;
   result: OptimizationResult | null;
+  /** Transfer jobs (Phase 7A): the plan or frontier run, instead of `result`. */
+  transfer: TransferRun | FrontierRun | null;
   error: string | null;
 }
 
@@ -99,6 +102,7 @@ export class JobManager {
       terminateAt: null,
       progress: null,
       result: null,
+      transfer: null,
       error: null,
     };
     this.remember(job);
@@ -203,13 +207,27 @@ export class JobManager {
         this.workerState = "busy";
         break;
       case "progress":
-        job.progress = { formationId: m.formationId, nodes: m.nodes, incumbent: m.incumbent };
+        job.progress = {
+          formationId: m.formationId,
+          nodes: m.nodes,
+          incumbent: m.incumbent,
+          ...(m.stage ? { stage: m.stage } : {}),
+        };
         break;
       case "result":
         this.finish(
           job,
           job.cancelRequested || m.result.cancelled ? "cancelled" : "finished",
           m.result,
+          null,
+        );
+        break;
+      case "transfer-result":
+        job.transfer = m.result;
+        this.finish(
+          job,
+          job.cancelRequested || m.result.cancelled ? "cancelled" : "finished",
+          null,
           null,
         );
         break;

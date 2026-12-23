@@ -64,6 +64,12 @@ import type {
   ScoringReferenceSummaryDto,
   ChemistryStylesSummaryDto,
   PlayerStylesDto,
+  MarketCandidateDto,
+  MarketSummaryDto,
+  SavedTransferPlanDto,
+  SavedTransferPlanSummaryDto,
+  TransferRequestDto,
+  TransferViewDto,
 } from "./api.js";
 import { buildCards, buildOverview, loadLocalCatalog, snapshotSummary } from "./club.js";
 import { BusyError, JobManager, type JobManagerOptions, type JobRecord } from "./jobs.js";
@@ -83,7 +89,9 @@ import {
 import {
   AppState,
   isValidResultId,
+  MAX_BUDGET_MS,
   PreferencesSchema,
+  type StoredTransferPlan,
   type ResultScoring,
   type StoredResult,
   type StoredSquad,
@@ -101,9 +109,24 @@ import {
   SaveSquadRequestSchema,
   SNAPSHOT_ID,
   StylesRequestSchema,
+  DemoMarketRequestSchema,
+  SaveTransferPlanRequestSchema,
+  TransferRequestSchema,
 } from "./validation.js";
 import { styleRecommendationDto } from "./styles.js";
 import type { JobInput } from "./workerProtocol.js";
+import { generateDemoMarket } from "../transfers/demoMarket.js";
+import {
+  candidateOptimizerCards,
+  candidateProfile,
+  DEFAULT_MAX_PRICE_AGE_HOURS,
+  MARKET_PLATFORMS,
+  selectMarket,
+  type AcceptedCandidate,
+  type MarketPlatform,
+  type MarketSelection,
+} from "../transfers/market.js";
+import { FRONTIER_BUDGETS } from "../transfers/plan.js";
 import type { z } from "zod";
 
 export class HttpError extends Error {
@@ -253,6 +276,19 @@ interface JobContext {
   view: Promise<OptimizationViewDto> | null;
 }
 
+interface TransferContext {
+  readonly settings: TransferRequestDto & { readonly snapshotId: string };
+  readonly snapshotId: string;
+  readonly profile: ScoringProfile;
+  readonly mode: ScoringMode;
+  readonly reference: ScoringReference | null;
+  readonly styles: ChemistryStyleTable | null;
+  readonly market: MarketSummaryDto;
+  /** Accepted candidates in solver-key order (key = -(index + 1)). */
+  readonly accepted: readonly AcceptedCandidate[];
+  view: Promise<TransferViewDto> | null;
+}
+
 export interface AppOptions {
   readonly dataDir: string;
   readonly jobs: Omit<JobManagerOptions, "onFinished">;
@@ -270,6 +306,7 @@ export class App {
   #importing = false;
   readonly #clubCache = new Map<string, ClubView>();
   readonly #jobCtx = new Map<string, JobContext>();
+  readonly #transferCtx = new Map<string, TransferContext>();
   /** Pending result writes, so a read right after a job finishes sees the record. */
   readonly #persisting = new Map<string, Promise<void>>();
   /** Serializes read-modify-write of result records (edits, undo, restore). */
@@ -709,7 +746,422 @@ export class App {
     return this.#jobDto(job);
   }
 
+  // --- transfers (Phase 7A) --------------------------------------------------------
+
+  /** The local market dataset checked against the club and a policy (fail-closed). */
+  async #market(
+    snapshot: ClubSnapshot,
+    platform: MarketPlatform,
+    maxPriceAgeHours: number,
+    stale: "flag" | "exclude",
+  ): Promise<{ summary: MarketSummaryDto; selection: MarketSelection | null }> {
+    const empty = (problem: string): { summary: MarketSummaryDto; selection: null } => ({
+      summary: {
+        available: false,
+        problem,
+        synthetic: false,
+        source: null,
+        generatedAt: null,
+        platform,
+        total: 0,
+        accepted: 0,
+        staleAccepted: 0,
+        rejected: 0,
+        rejectedExamples: [],
+        otherPlatform: 0,
+        excludedStale: 0,
+        alreadyOwned: 0,
+        maxPriceAgeHours,
+        stalePolicy: stale,
+      },
+      selection: null,
+    });
+    const stored = await this.state.market();
+    if (stored.state === "missing")
+      return empty(
+        "No market data. Generate the demonstration market (fictional players and prices) to try transfers.",
+      );
+    if (stored.state === "invalid") return empty("The local market file is not valid JSON.");
+    const raw = stored.data;
+    const r = selectMarket(
+      raw,
+      { platform, maxPriceAgeHours, stale, nowEpochMs: this.#now().getTime() },
+      {
+        resourceIds: new Set(snapshot.players.map((p) => p.resourceId)),
+        assetIds: new Set(snapshot.players.map((p) => p.assetId)),
+      },
+    );
+    if (!r.ok)
+      return empty(`The local market file is invalid: ${r.problems.slice(0, 3).join("; ")}`);
+    const m = r.market;
+    const generatedAt =
+      typeof raw === "object" &&
+      raw !== null &&
+      "generatedAt" in raw &&
+      typeof raw.generatedAt === "string"
+        ? raw.generatedAt
+        : null;
+    return {
+      summary: {
+        available: true,
+        problem: null,
+        synthetic: m.synthetic,
+        source: m.source,
+        generatedAt,
+        platform,
+        total:
+          m.accepted.length +
+          m.rejected.length +
+          m.otherPlatform +
+          m.excludedStale +
+          m.alreadyOwned.length,
+        accepted: m.accepted.length,
+        staleAccepted: m.accepted.filter((a) => a.stale).length,
+        rejected: m.rejected.length,
+        rejectedExamples: m.rejected.slice(0, 5),
+        otherPlatform: m.otherPlatform,
+        excludedStale: m.excludedStale,
+        alreadyOwned: m.alreadyOwned.length,
+        maxPriceAgeHours,
+        stalePolicy: stale,
+      },
+      selection: m,
+    };
+  }
+
+  async marketSummary(query: URLSearchParams): Promise<MarketSummaryDto> {
+    const platform = query.get("platform") ?? "console";
+    if (!(MARKET_PLATFORMS as readonly string[]).includes(platform))
+      throw new HttpError(400, "Unknown market platform.");
+    const hours = Number(query.get("maxPriceAgeHours") ?? DEFAULT_MAX_PRICE_AGE_HOURS);
+    if (!Number.isFinite(hours) || hours < 1 || hours > 24 * 365)
+      throw new HttpError(400, "maxPriceAgeHours must be between 1 and 8760.");
+    const stale = query.get("stalePolicy") ?? "flag";
+    if (stale !== "flag" && stale !== "exclude")
+      throw new HttpError(400, 'stalePolicy must be "flag" or "exclude".');
+    const snapshot = await this.#resolveSnapshot(query.get("snapshotId"));
+    return (await this.#market(snapshot, platform as MarketPlatform, hours, stale)).summary;
+  }
+
+  /**
+   * Writes the synthetic demonstration market (fictional players, generated
+   * prices) to the local, git-ignored market file. It never replaces a market
+   * file that is not itself synthetic.
+   */
+  async demoMarket(body: unknown): Promise<MarketSummaryDto> {
+    const req = parse(DemoMarketRequestSchema, body);
+    const existing = await this.state.market();
+    const data = existing.state === "ok" ? existing.data : null;
+    if (
+      existing.state !== "missing" &&
+      !(typeof data === "object" && data !== null && "synthetic" in data && data.synthetic === true)
+    )
+      throw new HttpError(
+        409,
+        "A market file that is not demonstration data (or is unreadable) exists; it is never overwritten with demonstration data.",
+      );
+    const snapshot = await this.#resolveSnapshot(req.snapshotId);
+    const seen = new Set<string>();
+    const affiliations = snapshot.players
+      .map((p) => p.affiliation)
+      .filter((a) => {
+        const k = `${String(a.clubId)}|${String(a.leagueId)}|${String(a.nationId)}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+    const now = this.#now().getTime();
+    await this.state.saveMarket(
+      generateDemoMarket({
+        seed: 27,
+        size: req.size,
+        nowEpochMs: now,
+        platform: req.platform,
+        affiliations,
+      }),
+    );
+    return (await this.#market(snapshot, req.platform, DEFAULT_MAX_PRICE_AGE_HOURS, "flag"))
+      .summary;
+  }
+
+  async transfers(body: unknown): Promise<JobDto> {
+    const req = parse(TransferRequestSchema, body);
+    if (req.objective === "chemistry-adjusted" && req.chemistryWeight !== 0)
+      throw new HttpError(
+        400,
+        "The chemistry-adjusted objective has no chemistry weight; send chemistryWeight 0.",
+      );
+    if (req.objective !== "chemistry-adjusted" && req.stylePolicy !== "equipped")
+      throw new HttpError(
+        400,
+        "Optimizing chemistry styles applies only to the chemistry-adjusted objective.",
+      );
+    if (req.lockedItems.some((id) => req.excludedItems.includes(id)))
+      throw new HttpError(400, "A card cannot be both locked and excluded.");
+    if (req.task === "plan" && req.timeLimitMs > MAX_BUDGET_MS)
+      throw new HttpError(
+        400,
+        `A single transfer plan may search for at most ${String(MAX_BUDGET_MS / 1000)} s; only a budget frontier may run longer.`,
+      );
+    const profile = this.#profile(req.profileId);
+    const formation = getFormation(req.formationId);
+    if (!formation) throw new HttpError(400, `Unknown formation "${req.formationId}".`);
+    if (formation.verification !== "verified" && !req.allowUnverified)
+      throw new HttpError(
+        400,
+        `Formation ${req.formationId} has an unverified layout. Enable unverified formations to use it.`,
+      );
+    const snapshot = await this.#resolveSnapshot(req.snapshotId);
+    const prefs = await this.state.preferences();
+    const mode = req.scoringMode;
+    // The frozen reference and style table are reused as they are: candidates
+    // never rebuild them.
+    const reference = await this.#reference(mode);
+    const styles = req.objective === "chemistry-adjusted" ? await this.#chemistryStyles() : null;
+    const market = await this.#market(
+      snapshot,
+      req.platform,
+      req.maxPriceAgeHours,
+      req.stalePolicy,
+    );
+    if (!market.selection) throw new HttpError(409, market.summary.problem ?? "No market data.");
+    const inferred =
+      mode === "enhanced-experimental" && reference ? inferredPlayStyleMap(reference) : undefined;
+    const marketCards = candidateOptimizerCards(market.selection.accepted, {
+      mode,
+      ...(inferred ? { inferredPlayStyles: inferred } : {}),
+      ...(styles ? { chemistryStyles: styles } : {}),
+      priceBuffer: req.priceBufferPct / 100,
+    });
+    const scoring =
+      mode === "baseline" && !styles
+        ? {}
+        : await (async () => {
+            const view = await this.#clubView(snapshot.id, profile, mode, reference, styles);
+            return {
+              scoringMode: mode,
+              scoringCards: [...view.scoringCards],
+              ...(view.profile.detailedReference
+                ? { detailedReference: view.profile.detailedReference }
+                : {}),
+            };
+          })();
+    const input: JobInput = {
+      ...scoring,
+      ...(styles ? { chemistryStyles: styles, stylePolicy: req.stylePolicy } : {}),
+      players: snapshot.players,
+      classifications: Object.entries(prefs.classifications).map(
+        ([id, c]) => [Number(id), c] as const,
+      ),
+      formations: [formation],
+      profileId: profile.id,
+      objective: req.objective,
+      chemistryWeight: req.chemistryWeight,
+      minChemistry: req.minChemistry,
+      loanPolicy: req.includeActiveLoans ? "active" : "exclude",
+      lockedItems: req.lockedItems,
+      excludedItems: req.excludedItems,
+      positionLocks: [],
+      managers: [req.manager],
+      count: 1,
+      timeLimitMs: req.timeLimitMs,
+      strictChemistry: req.strictChemistry,
+      club: {
+        observed: snapshot.completeness.observed,
+        expectedTotal: snapshot.completeness.expectedTotal,
+      },
+      nowEpochSeconds: Math.floor(this.#now().getTime() / 1000),
+      transfer: {
+        task: req.task,
+        market: marketCards,
+        budget: { coins: req.budget, maxPurchases: req.maxPurchases },
+        priceBuffer: req.priceBufferPct / 100,
+        frontierBudgets: req.task === "frontier" ? [...FRONTIER_BUDGETS, req.budget] : [],
+      },
+    };
+    let job: JobRecord;
+    try {
+      job = this.jobs.submit(input);
+    } catch (err) {
+      if (err instanceof BusyError) throw new HttpError(409, err.message);
+      throw err;
+    }
+    this.#transferCtx.set(job.id, {
+      settings: { ...req, snapshotId: snapshot.id },
+      snapshotId: snapshot.id,
+      profile,
+      mode,
+      reference,
+      styles,
+      market: market.summary,
+      accepted: market.selection.accepted,
+      view: null,
+    });
+    for (const id of this.#transferCtx.keys()) {
+      if (!this.jobs.get(id)) this.#transferCtx.delete(id);
+    }
+    return this.#jobDto(job);
+  }
+
+  async #transferView(job: JobRecord, ctx: TransferContext): Promise<TransferViewDto> {
+    const run = job.transfer;
+    if (!run) throw new Error("Internal error: no transfer run to view.");
+    const club = await this.#clubView(
+      ctx.snapshotId,
+      ctx.profile,
+      ctx.mode,
+      ctx.reference,
+      ctx.styles,
+    );
+    const plans = run.kind === "plan" ? [run.plan] : run.rows.map((f) => f.plan);
+    const keys = new Set<number>();
+    for (const pl of plans)
+      for (const l of [pl.original, pl.proposed])
+        for (const s of l?.slots ?? []) keys.add(s.itemId);
+    const cards: Record<string, ClubCardDto> = {};
+    const candidates: Record<string, MarketCandidateDto> = {};
+    for (const key of keys) {
+      if (key > 0) {
+        const c = club.byId.get(key);
+        if (c) cards[String(key)] = c;
+        continue;
+      }
+      const a = ctx.accepted[-key - 1];
+      if (!a) continue;
+      const c = a.candidate;
+      const profile = candidateProfile(c);
+      candidates[String(key)] = {
+        key,
+        candidateId: c.candidateId,
+        resourceId: c.resourceId,
+        assetId: c.assetId,
+        name: c.name,
+        shortName: c.shortName,
+        versionName: c.versionName,
+        rating: c.rating,
+        preferred: c.positions.preferred,
+        eligible: c.positions.eligible,
+        clubId: c.affiliation.clubId,
+        leagueId: c.affiliation.leagueId,
+        nationId: c.affiliation.nationId,
+        classification: {
+          value: c.classification.value,
+          basis: c.classification.basis,
+          applied: profile.classification !== "unknown",
+        },
+        price: { ...c.price, ageHours: a.ageHours, stale: a.stale },
+        provenance: c.provenance,
+        chemistryStyleId: c.chemistryStyleId,
+      };
+    }
+    const m = ctx.market;
+    const purchaseStyle =
+      ctx.settings.objective !== "chemistry-adjusted"
+        ? "Chemistry styles do not affect this objective."
+        : ctx.settings.stylePolicy === "optimize"
+          ? "HYPOTHETICAL STYLES: each purchase is scored with its best compatible chemistry style. This assumes the consumable is available; its cost is NOT in the budget or in any price."
+          : "Each purchase keeps the chemistry style recorded on its listing; when the listing records none, it is scored with no style (no boosts). No consumable is included in any price.";
+    const notes = [
+      ...(m.synthetic
+        ? [
+            "DEMONSTRATION DATA: fictional players with generated prices. Not real players, cards or market prices.",
+          ]
+        : []),
+      "Prices are quoted observations from the market file, not guaranteed purchase prices.",
+      ...(ctx.settings.priceBufferPct > 0
+        ? [
+            `Safety buffer ${String(ctx.settings.priceBufferPct)}%: the budget counts each quote plus ${String(ctx.settings.priceBufferPct)}%, rounded up to whole coins. The quotes themselves are unchanged.`,
+          ]
+        : []),
+      `"Optimal" means best within the ${String(m.accepted)} supplied candidates on ${m.platform}, not the whole transfer market.`,
+      "Displaced players stay in your club: nothing is sold, and your owned-card snapshot is not changed.",
+      ...(m.staleAccepted > 0
+        ? [
+            `${String(m.staleAccepted)} candidate price(s) are older than ${String(m.maxPriceAgeHours)} h (flagged, still used).`,
+          ]
+        : []),
+      ...(ctx.mode === "baseline"
+        ? []
+        : [
+            `Scores use the frozen scoring reference ${ctx.reference?.id ?? "(none)"}; it was not rebuilt for the candidates.`,
+          ]),
+      purchaseStyle,
+    ];
+    return {
+      jobId: job.id,
+      snapshotId: ctx.snapshotId,
+      settings: ctx.settings,
+      profile: profileDto(ctx.profile),
+      ruleset: RULESET,
+      scoring: {
+        mode: ctx.mode,
+        referenceId: ctx.reference?.id ?? null,
+        chemistryStylesId: ctx.styles?.id ?? null,
+        stylePolicy: ctx.styles ? ctx.settings.stylePolicy : null,
+        purchaseStyle,
+      },
+      market: m,
+      run,
+      cards,
+      candidates,
+      notes,
+    };
+  }
+
+  async saveTransferPlan(body: unknown): Promise<SavedTransferPlanDto> {
+    const req = parse(SaveTransferPlanRequestSchema, body);
+    const job = this.jobs.get(req.jobId);
+    const ctx = this.#transferCtx.get(req.jobId);
+    if (!job?.transfer || !ctx)
+      throw new HttpError(404, "No finished transfer plan with that job ID (kept in memory only).");
+    ctx.view ??= this.#transferView(job, ctx);
+    const view = await ctx.view;
+    if (view.run.kind !== "plan")
+      throw new HttpError(400, "Only a single transfer plan can be saved, not a budget frontier.");
+    const plan: StoredTransferPlan = {
+      id: this.state.newSquadId(),
+      name: req.name,
+      savedAt: this.#now().toISOString(),
+      hypothetical: true,
+      view: { ...view, run: view.run },
+    };
+    await this.state.saveTransferPlan(plan);
+    return plan;
+  }
+
+  async transferPlans(): Promise<SavedTransferPlanSummaryDto[]> {
+    return (await this.state.listTransferPlans()).map((p) => ({
+      id: p.id,
+      name: p.name,
+      savedAt: p.savedAt,
+      snapshotId: p.view.snapshotId,
+      synthetic: p.view.market.synthetic,
+      budget: p.view.settings.budget,
+      coins: p.view.run.plan.spend.coins,
+      purchases: p.view.run.plan.spend.purchases,
+      objectiveChange: p.view.run.plan.change.objective,
+      status: p.view.run.plan.status,
+    }));
+  }
+
+  async transferPlan(id: string): Promise<SavedTransferPlanDto> {
+    const p = await this.state.getTransferPlan(id);
+    if (!p) throw new HttpError(404, "Saved transfer plan not found.");
+    return p;
+  }
+
+  async deleteTransferPlan(id: string): Promise<void> {
+    if (!(await this.state.deleteTransferPlan(id)))
+      throw new HttpError(404, "Saved transfer plan not found.");
+  }
+
   async #jobDto(job: JobRecord): Promise<JobDto> {
+    const tctx = this.#transferCtx.get(job.id);
+    let transfer: TransferViewDto | null = null;
+    if (job.transfer && tctx) {
+      tctx.view ??= this.#transferView(job, tctx);
+      transfer = await tctx.view;
+    }
     const ctx = this.#jobCtx.get(job.id);
     let result: OptimizationViewDto | null = null;
     if (job.result && ctx) {
@@ -727,6 +1179,7 @@ export class App {
       stopReason: job.stopReason,
       progress: job.progress,
       result,
+      ...(tctx ? { transfer } : {}),
       error: job.error,
     };
   }

@@ -47,6 +47,13 @@ architecture, roadmap and decisions.
   lineup and styles (`optimize --objective chemistry-adjusted --style-policy optimize`). It
   assumes every consumable is available, with no prices or inventory, and never changes your
   club data.
+- A budget-constrained **transfer optimizer** (Phase 7A): the best XI from your cards plus
+  affordable purchases from a local market file, jointly optimized with chemistry, with a budget
+  frontier and price sensitivity (`fc27-club transfers`, or the **Transfers** page). Plans are
+  hypothetical: nothing is bought or sold and your club data never changes. So far only a
+  synthetic **demonstration** market exists (`fc27-club market-demo`): fictional players with
+  generated prices, labelled as such everywhere. Optimal means optimal within the supplied
+  candidates. See [docs/transfer-optimization.md](docs/transfer-optimization.md).
 
 ## Install
 

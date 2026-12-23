@@ -81,12 +81,13 @@ export type ChemistryProfile =
  * "observed": a card the user recorded by hand (e.g. from an in-game screen)
  * that is not in any snapshot. It has no item or asset ID.
  */
-export type CardOrigin = "snapshot" | "observed";
+/** "market": a hypothetical transfer candidate (Phase 7A), never an owned card. */
+export type CardOrigin = "snapshot" | "observed" | "market";
 
 /** The minimal card view the engine needs. */
 export interface ChemistryCard {
   readonly origin: CardOrigin;
-  /** Owned item ID; null only for observed records. */
+  /** Owned item ID; null for observed records and market candidates. */
   readonly itemId: number | null;
   /** Underlying player identity (two versions of one player share it); null only for observed records. */
   readonly assetId: number | null;

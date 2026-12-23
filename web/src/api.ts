@@ -28,6 +28,10 @@ import type {
   StyleRecommendationsRequestDto,
   PlayerStylesDto,
   ScoringMode,
+  MarketSummaryDto,
+  SavedTransferPlanDto,
+  SavedTransferPlanSummaryDto,
+  TransferRequestDto,
 } from "./types.js";
 
 const CLIENT_HEADER = "X-FC27-Client";
@@ -117,6 +121,31 @@ export const api = {
     call<ResultRecordDto>("POST", `/api/results/${encodeURIComponent(id)}/restore`, { rank }),
   inspectResult: (id: string, req: ResultInspectRequestDto) =>
     call<InspectDto>("POST", `/api/results/${encodeURIComponent(id)}/inspect`, req),
+  market: (p: {
+    snapshotId: string | null;
+    platform: string;
+    maxPriceAgeHours: number;
+    stalePolicy: string;
+  }) =>
+    call<MarketSummaryDto>(
+      "GET",
+      `/api/transfers/market${q({
+        snapshotId: p.snapshotId,
+        platform: p.platform,
+        maxPriceAgeHours: String(p.maxPriceAgeHours),
+        stalePolicy: p.stalePolicy,
+      })}`,
+    ),
+  demoMarket: (req: { snapshotId: string | null; platform: string; size: number }) =>
+    call<MarketSummaryDto>("POST", "/api/transfers/demo-market", req),
+  transfers: (req: TransferRequestDto) => call<JobDto>("POST", "/api/transfers", req),
+  transferPlans: () => call<SavedTransferPlanSummaryDto[]>("GET", "/api/transfer-plans"),
+  transferPlan: (id: string) =>
+    call<SavedTransferPlanDto>("GET", `/api/transfer-plans/${encodeURIComponent(id)}`),
+  saveTransferPlan: (req: { name: string; jobId: string }) =>
+    call<SavedTransferPlanDto>("POST", "/api/transfer-plans", req),
+  deleteTransferPlan: (id: string) =>
+    call<undefined>("DELETE", `/api/transfer-plans/${encodeURIComponent(id)}`),
 };
 
 export function errorText(err: unknown): string {

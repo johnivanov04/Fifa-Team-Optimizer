@@ -23,6 +23,7 @@ import {
   WALL,
 } from "./fixtures/chemistryStyles.js";
 import { consistentDetailed } from "./fixtures/enhancedClub.js";
+import { planTransfers } from "../src/transfers/plan.js";
 
 /** Synthetic styles and unboosted detail on every card (10% without detail). */
 function styledClub(
@@ -230,6 +231,71 @@ describe.runIf(ON)("optimizer benchmarks", () => {
             for (const solver of solvers) {
               bench(`synthetic-${String(size)}-s1`, cards, label, solver, budget, extra);
             }
+          }
+        }
+      }
+    },
+    24 * 60 * 60 * 1000,
+  );
+  it(
+    "transfers: owned club plus market candidates",
+    () => {
+      const pairs = (process.env["BENCH_TRANSFER_SIZES"] ?? "100:500,500:2000,1000:5000")
+        .split(",")
+        .map((x) => x.split(":").map(Number) as [number, number]);
+      // The whole plan's limit, shared by its stages (Phase 7A-B semantics).
+      const totalMs = Number(process.env["BENCH_TRANSFER_BUDGET_MS"] ?? "60000");
+      for (const [ownedSize, marketSize] of pairs) {
+        const owned = syntheticClub(ownedSize, ownedSize * 7 + 3);
+        const market: OptimizerCard[] = syntheticClub(marketSize, marketSize * 13 + 5).map(
+          (c, i) => ({
+            ...c,
+            itemId: -(i + 1),
+            assetId: c.assetId + 50_000_000,
+            chemistry: {
+              ...c.chemistry,
+              origin: "market",
+              itemId: null,
+              assetId: c.assetId + 50_000_000,
+              loan: null,
+            },
+            scoring: { ...c.scoring, itemId: null },
+            loan: null,
+            // Synthetic price shape: roughly exponential in rating.
+            purchase: {
+              price: Math.round((1500 * Math.pow(1.55, c.rating - 78)) / 100) * 100 + 200,
+            },
+          }),
+        );
+        for (const solver of solvers) {
+          for (const coins of [100_000, 1_000_000]) {
+            const t0 = Date.now();
+            const plan = planTransfers({
+              config: { ...request([], { solver, highs }) },
+              owned,
+              market,
+              budget: { coins, maxPurchases: 3 },
+              timeMs: totalMs,
+            });
+            report({
+              dataset: `transfers-${String(ownedSize)}-owned-${String(marketSize)}-market`,
+              scenario: `budget-${String(coins)}`,
+              solver,
+              totalLimitMs: totalMs,
+              wallMs: Date.now() - t0,
+              status: plan.status,
+              proof: plan.proof,
+              source: plan.source,
+              originalStatus: plan.originalStatus,
+              phases: plan.phases,
+              timing: plan.timing,
+              purchases: plan.spend.purchases,
+              coins: plan.spend.coins,
+              objectiveChange: plan.change.objective,
+              checksOk: plan.checks.every((c) => c.ok),
+              peakRssMb: Math.round(process.resourceUsage().maxRSS / 1024),
+            });
+            expect(plan.checks.every((c) => c.ok)).toBe(true);
           }
         }
       }

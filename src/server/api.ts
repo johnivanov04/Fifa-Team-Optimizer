@@ -18,6 +18,8 @@ import type {
 } from "../optimizer/types.js";
 import type { PlayerScore, ScoringMode } from "../scoring/types.js";
 import type { StylePolicy } from "../scoring/styleRecommendations.js";
+import type { MarketPlatform } from "../transfers/market.js";
+import type { FrontierRun, TransferRun } from "../transfers/plan.js";
 
 export type { StylePolicy } from "../scoring/styleRecommendations.js";
 export type { StyleSummary } from "../optimizer/types.js";
@@ -417,6 +419,143 @@ export interface OptimizeRequestDto {
   readonly stylePolicy?: StylePolicy;
 }
 
+// --- transfers (Phase 7A) -----------------------------------------------------------
+
+export interface TransferRequestDto {
+  readonly snapshotId: string | null;
+  readonly formationId: string;
+  readonly allowUnverified: boolean;
+  readonly profileId: string;
+  readonly objective: ObjectiveMode;
+  readonly chemistryWeight: number;
+  readonly scoringMode: ScoringMode;
+  readonly stylePolicy: StylePolicy;
+  readonly minChemistry: number;
+  readonly includeActiveLoans: boolean;
+  readonly manager: Manager | null;
+  readonly strictChemistry: boolean;
+  readonly lockedItems: readonly number[];
+  readonly excludedItems: readonly number[];
+  readonly budget: number;
+  readonly maxPurchases: number;
+  readonly platform: MarketPlatform;
+  readonly maxPriceAgeHours: number;
+  readonly stalePolicy: "flag" | "exclude";
+  /** One plan, or the budget frontier (the default budgets plus this one): separate jobs. */
+  readonly task: "plan" | "frontier";
+  /** Safety buffer on quoted prices, in percent: the budget counts quote × (1 + buffer), rounded up. */
+  readonly priceBufferPct: 0 | 5 | 10 | 20;
+  /** The whole job's search limit, shared by its stages. */
+  readonly timeLimitMs: number;
+}
+
+/** The local market dataset, validated against the current club and policy. */
+export interface MarketSummaryDto {
+  /** False when there is no usable market file (see `problem`). */
+  readonly available: boolean;
+  readonly problem: string | null;
+  /** True for demonstration data: fictional players, generated prices. */
+  readonly synthetic: boolean;
+  readonly source: string | null;
+  readonly generatedAt: string | null;
+  readonly platform: MarketPlatform;
+  readonly total: number;
+  readonly accepted: number;
+  readonly staleAccepted: number;
+  readonly rejected: number;
+  /** Up to five rejected candidates with their reasons. */
+  readonly rejectedExamples: readonly {
+    readonly ref: string;
+    readonly reasons: readonly string[];
+  }[];
+  readonly otherPlatform: number;
+  readonly excludedStale: number;
+  readonly alreadyOwned: number;
+  readonly maxPriceAgeHours: number;
+  readonly stalePolicy: "flag" | "exclude";
+}
+
+export interface MarketCandidateDto {
+  /** Solver key (negative); never an owned item ID. */
+  readonly key: number;
+  readonly candidateId: string;
+  readonly resourceId: number;
+  readonly assetId: number;
+  readonly name: string;
+  readonly shortName: string | null;
+  readonly versionName: string | null;
+  readonly rating: number;
+  readonly preferred: string;
+  readonly eligible: readonly string[];
+  readonly clubId: number | null;
+  readonly leagueId: number | null;
+  readonly nationId: number | null;
+  readonly classification: {
+    readonly value: string;
+    readonly basis: string;
+    /** Whether it is used for chemistry (provider claims never are). */
+    readonly applied: boolean;
+  };
+  readonly price: {
+    readonly coins: number;
+    readonly platform: MarketPlatform;
+    readonly observedAt: string;
+    /** Always "quoted": a past observation, not a guaranteed purchase price. */
+    readonly kind: "quoted";
+    readonly ageHours: number;
+    readonly stale: boolean;
+  };
+  readonly provenance: { readonly source: string; readonly note: string | null };
+  /** The chemistry style assumed for this purchase, as listed (null: none). */
+  readonly chemistryStyleId: number | null;
+}
+
+export interface TransferViewDto<R extends TransferRun | FrontierRun = TransferRun | FrontierRun> {
+  readonly jobId: string;
+  readonly snapshotId: string;
+  readonly settings: TransferRequestDto & { readonly snapshotId: string };
+  readonly profile: ProfileDto;
+  readonly ruleset: { readonly id: string; readonly version: string };
+  readonly scoring: {
+    readonly mode: ScoringMode;
+    readonly referenceId: string | null;
+    readonly chemistryStylesId: string | null;
+    readonly stylePolicy: StylePolicy | null;
+    /** How purchases are given a chemistry style (no consumable is priced in). */
+    readonly purchaseStyle: string;
+  };
+  readonly market: MarketSummaryDto;
+  /** A plan job's run, or a frontier job's. */
+  readonly run: R;
+  /** Owned cards of the original and proposed XIs. */
+  readonly cards: Readonly<Record<string, ClubCardDto>>;
+  /** Candidates of the plans (by solver key). */
+  readonly candidates: Readonly<Record<string, MarketCandidateDto>>;
+  readonly notes: readonly string[];
+}
+
+export interface SavedTransferPlanSummaryDto {
+  readonly id: string;
+  readonly name: string;
+  readonly savedAt: string;
+  readonly snapshotId: string;
+  readonly synthetic: boolean;
+  readonly budget: number;
+  readonly coins: number;
+  readonly purchases: number;
+  readonly objectiveChange: number | null;
+  readonly status: string;
+}
+
+export interface SavedTransferPlanDto {
+  readonly id: string;
+  readonly name: string;
+  readonly savedAt: string;
+  /** Always true: a saved plan is never applied to the owned club. */
+  readonly hypothetical: true;
+  readonly view: TransferViewDto<TransferRun>;
+}
+
 export type JobState =
   | "queued"
   | "initializing"
@@ -431,6 +570,8 @@ export interface JobProgressDto {
   readonly formationId: string;
   readonly nodes: number;
   readonly incumbent: number | null;
+  /** Transfer jobs: the stage being searched (step 0: the shared owned-only XI). */
+  readonly stage?: { readonly step: number; readonly steps: number; readonly label: string };
 }
 
 export interface JobDto {
@@ -444,6 +585,8 @@ export interface JobDto {
   readonly stopReason: "user" | "budget-overrun" | null;
   readonly progress: JobProgressDto | null;
   readonly result: OptimizationViewDto | null;
+  /** Transfer jobs: the plan or frontier view (null for lineup jobs and until finished). */
+  readonly transfer?: TransferViewDto | null;
   readonly error: string | null;
 }
 

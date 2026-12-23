@@ -22,6 +22,10 @@ export type SolverUsed = "branch-and-bound" | "highs";
 
 /** A card the optimizer may select. */
 export interface OptimizerCard {
+  /**
+   * Owned item ID. For a market candidate (`purchase` set) a negative solver
+   * key instead, so it can never collide with or pass as an owned item.
+   */
   readonly itemId: number;
   readonly assetId: number;
   readonly rating: number;
@@ -31,6 +35,16 @@ export interface OptimizerCard {
     readonly matchesRemaining: number | null;
     readonly expiresAtEpochSeconds: number | null;
   } | null;
+  /**
+   * Transfers (Phase 7A): a hypothetical market candidate, not an owned card.
+   * `price` is a quoted price in whole coins, charged only if the card starts.
+   */
+  readonly purchase?: {
+    /** The price counted against the budget: the quote, or the quote plus a safety buffer (rounded up). */
+    readonly price: number;
+    /** The observed (quoted) price when a buffer was added; absent when `price` is the quote. */
+    readonly quoted?: number;
+  };
 }
 
 export type ObjectiveMode =
@@ -86,6 +100,16 @@ export interface OptimizeRequest {
   readonly strictChemistry?: boolean;
   readonly ruleset: ChemistryRuleset;
   readonly affiliations?: ClubAffiliations;
+  /**
+   * Transfers (Phase 7A): coins and number of purchases allowed for market
+   * candidates (cards with `purchase`). Required when the pool has any.
+   */
+  readonly budget?: { readonly coins: number; readonly maxPurchases: number };
+  /**
+   * Transfers, second pass: return the cheapest lineup (coins, then purchases)
+   * whose objective is at least this value. Requires `budget` and count 1.
+   */
+  readonly spendFloor?: number;
   /** Number of lineups to return (default 5). */
   readonly count?: number;
   /** Each alternative must differ from every earlier one by at least this many starters (default 1). */
@@ -139,6 +163,8 @@ export interface SearchStats {
   readonly solver: SolverUsed;
   /** Model construction time (HiGHS) in ms; 0 for branch-and-bound. */
   readonly buildMs: number;
+  /** Problem compilation (scores, chemistry contributions) in ms; absent before Phase 7A-B. */
+  readonly compileMs?: number;
   /** Time to the first feasible lineup (incumbent), in ms from the start of this search. */
   readonly firstFeasibleMs: number | null;
   /** Set when HiGHS failed and branch-and-bound was used instead. */
@@ -275,6 +301,8 @@ export interface RecommendedLineup {
   readonly stylePolicy?: StylePolicy;
   /** Chemistry-adjusted lineups with a style table (Phase 4D): recommended style changes. */
   readonly styleSummary?: StyleSummary | null;
+  /** Transfers: coins spent on market candidates and the number bought. */
+  readonly spend?: { readonly coins: number; readonly purchases: number };
   /** "optimal": best under the model given the constraints and earlier alternatives. */
   readonly optimality: "optimal" | "feasible";
   readonly chemistryProvisional: boolean;

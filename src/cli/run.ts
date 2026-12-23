@@ -16,6 +16,7 @@ import {
 } from "../enrichment/playStyleInference.js";
 import {
   buildScoringReference,
+  inferredPlayStyleMap,
   ScoringReferenceSchema,
   scoringCardsFor,
   type ScoringReference,
@@ -55,6 +56,7 @@ import {
 import {
   SCORING_POSITIONS,
   type ScoringCard,
+  type ScoringMode,
   type ScoringPosition,
   type ScoringProfile,
 } from "../scoring/types.js";
@@ -65,7 +67,7 @@ import type { ChemistryProfile, Formation, Manager } from "../chemistry/types.js
 import { toOptimizerCards } from "../optimizer/input.js";
 import { optimizeLineups } from "../optimizer/optimize.js";
 import { loadHighs, type HighsInstance } from "../optimizer/highs.js";
-import type { ObjectiveMode } from "../optimizer/types.js";
+import type { ObjectiveMode, OptimizeRequest, OptimizerCard } from "../optimizer/types.js";
 import { z } from "zod";
 import { DEFAULT_SNAPSHOT_DIR, SnapshotNotFoundError, SnapshotStore } from "../snapshots/store.js";
 import { computeSyncStatus, syncToStore } from "../sync/sync.js";
@@ -90,6 +92,22 @@ import {
   type CatalogueStats,
 } from "../metadata/datafluxor/planner.js";
 import { formatImportPlan } from "./importPlanReport.js";
+import { formatFrontier, formatTransfers } from "./transferReport.js";
+import { generateDemoMarket } from "../transfers/demoMarket.js";
+import {
+  candidateOptimizerCards,
+  DEFAULT_MAX_PRICE_AGE_HOURS,
+  MARKET_PLATFORMS,
+  selectMarket,
+  type MarketPlatform,
+} from "../transfers/market.js";
+import {
+  FRONTIER_BUDGETS,
+  runTransferPlan,
+  transferFrontier,
+  type FrontierRun,
+  type TransferRun,
+} from "../transfers/plan.js";
 import {
   formatConflicts,
   formatCoverage,
@@ -165,6 +183,8 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club optimize [options]
        fc27-club import-plan [options]
        fc27-club datafluxor-import [options]
+       fc27-club transfers --market <file> --budget <coins> [options]
+       fc27-club market-demo --out <file> [--size <n>] [--platform console|pc]
 
 Commands:
   report      Parse club export file(s) and print an import report. Saves nothing.
@@ -196,6 +216,11 @@ Commands:
                    writes it, e.g. ${DEFAULT_CHEMISTRY_STYLES_PATH}).
                    Provider data, not verified in-game. Offline.
   optimize    Find the best starting XI(s) for the snapshot's cards.
+  transfers   Best starting XI from owned cards plus affordable purchases from a
+              local market file (hypothetical: nothing is bought, sold or
+              changed in the club). Optimal means within the file's candidates.
+  market-demo Write a synthetic DEMONSTRATION market (fictional players,
+              generated prices) for trying "transfers". Offline.
   import-plan Estimate the DataFluxor requests a metadata import of the
               snapshot's cards would need, and show the license gate.
               Offline: makes no requests and imports nothing.
@@ -296,6 +321,34 @@ Import-plan options:
                            ${DEFAULT_DATAFLUXOR_DIR}).
   --json                   Print machine-readable JSON.
 
+Transfers options (also every optimize option except --count, --min-different,
+--lock-position and --all-formations; exactly one --formation):
+  --market <file>          Market candidates (schema version 1). Required.
+  --budget <coins>         Coins available for purchases. Required.
+  --max-purchases <n>      At most n purchases (0-11, default 3).
+  --platform <p>           console (default) or pc; other platforms' prices are
+                           never mixed in.
+  --max-price-age <hours>  Quotes older than this are stale (default 24).
+  --stale <policy>         flag (default: use, but mark) or exclude.
+  --frontier               Plan at several budgets instead of one (default
+                           0,25000,50000,100000,150000,250000,500000,1000000
+                           plus --budget). A separate, longer run.
+  --budgets <list>         Comma-separated budgets for --frontier.
+  --price-buffer <pct>     Safety buffer: 0 (default), 5, 10 or 20. The budget
+                           counts each quote plus pct percent, rounded up; the
+                           quotes themselves are reported unchanged.
+  --price-increase <pct>   Re-plan with every quoted price raised by pct percent
+                           (rounded up), e.g. 10, 20, 30.
+  --time-limit <s>         The WHOLE run's limit, shared by its stages
+                           (owned-only XI, best plan, cheapest plan; per budget
+                           with --frontier).
+
+Market-demo options:
+  --out <file>             Where to write it (e.g. data/market/market.json).
+  --size <n>               Number of fictional candidates (default 500).
+  --platform <p>           Main platform of the quotes (default console).
+  --snapshot <ref>         Club whose clubs, leagues and nations are reused.
+
 DataFluxor import options (also --snapshot, --license, --cache-dir,
 --max-age-days, --max-pages):
   --approve-requests <n>   Requests approved for this run; must cover the plan's
@@ -337,6 +390,8 @@ type Command =
   | "scoring-reference"
   | "chemistry-styles"
   | "optimize"
+  | "transfers"
+  | "market-demo"
   | "import-plan"
   | "datafluxor-import";
 
@@ -455,6 +510,42 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "style-policy",
     "chemistry-styles",
   ],
+  transfers: [
+    "store",
+    "snapshot",
+    "profile",
+    "adjust",
+    "json",
+    "formation",
+    "allow-unverified",
+    "objective",
+    "chemistry-weight",
+    "min-chemistry",
+    "lock",
+    "exclude",
+    "loans",
+    "manager",
+    "classifications",
+    "strict-chemistry",
+    "score-source",
+    "metadata",
+    "reference",
+    "time-limit",
+    "solver",
+    "style-policy",
+    "chemistry-styles",
+    "market",
+    "budget",
+    "max-purchases",
+    "platform",
+    "max-price-age",
+    "stale",
+    "frontier",
+    "budgets",
+    "price-increase",
+    "price-buffer",
+  ],
+  "market-demo": ["store", "snapshot", "out", "size", "platform", "json"],
   "import-plan": [
     "store",
     "snapshot",
@@ -549,6 +640,17 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         strategy: { type: "string" },
         "from-saved": { type: "string", multiple: true },
         "init-allowance": { type: "string" },
+        market: { type: "string" },
+        budget: { type: "string" },
+        "max-purchases": { type: "string" },
+        platform: { type: "string" },
+        "max-price-age": { type: "string" },
+        stale: { type: "string" },
+        frontier: { type: "boolean" },
+        budgets: { type: "string" },
+        "price-increase": { type: "string" },
+        "price-buffer": { type: "string" },
+        size: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -706,6 +808,12 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
       case "optimize":
         requireArgs(args, 0, "optimize takes options only");
         return await runOptimize(values, store, json, io);
+      case "transfers":
+        requireArgs(args, 0, "transfers takes options only");
+        return await runTransfersCommand(values, store, json, io);
+      case "market-demo":
+        requireArgs(args, 0, "market-demo takes options only");
+        return await runMarketDemo(values, store, json, io);
       case "import-plan": {
         requireArgs(args, 0, "import-plan takes options only");
         const maxPages = optionalCount(values["max-pages"], "--max-pages");
@@ -1295,12 +1403,26 @@ function parseManagers(args: readonly string[] | undefined): (Manager | null)[] 
   });
 }
 
-async function runOptimize(
+/** Everything an optimization needs except the request's result-shaping options. */
+interface PreparedOptimization {
+  readonly snapshot: ClubSnapshot;
+  readonly cards: OptimizerCard[];
+  readonly config: Omit<OptimizeRequest, "cards" | "count" | "minDifferentPlayers">;
+  readonly scoreSource: ScoringMode | "rating";
+  readonly reference: ScoringReference | null;
+  readonly styles: ChemistryStyleTable | undefined;
+}
+
+/**
+ * Parses the optimizer options and loads the snapshot, scoring cards, frozen
+ * reference and style table: shared by "optimize" and "transfers", so both run
+ * under exactly the same configuration.
+ */
+async function prepareOptimization(
   v: OptimizeValues,
   store: SnapshotStore,
-  json: boolean,
   io: CliIO,
-): Promise<number> {
+): Promise<PreparedOptimization | { exitCode: number }> {
   const objective = v.objective ?? "balanced";
   if (!["balanced", "quality", "chemistry-first", "chemistry-adjusted"].includes(objective)) {
     throw new UsageError(
@@ -1379,14 +1501,14 @@ async function runOptimize(
       data = JSON.parse(await io.readFile(v.classifications)) as unknown;
     } catch (err) {
       io.stderr(`Cannot read classifications file: ${errorMessage(err)}\n`);
-      return EXIT_USAGE;
+      return { exitCode: EXIT_USAGE };
     }
     const parsed = ClassificationsSchema.safeParse(data);
     if (!parsed.success) {
       io.stderr(
         'Classifications file must map item IDs to "standard", "icon", "hero" or "hall-of-fut".\n',
       );
-      return EXIT_USAGE;
+      return { exitCode: EXIT_USAGE };
     }
     for (const [id, classification] of Object.entries(parsed.data)) {
       declared.set(Number(id), { classification, basis: "declared" });
@@ -1394,23 +1516,25 @@ async function runOptimize(
   }
 
   const snapshot = await store.resolve(v.snapshot ?? "latest");
+  let reference: ScoringReference | null = null;
   let styles: ChemistryStyleTable | undefined;
   if (stylesFile !== undefined) {
     const loaded = await readChemistryStyleTable(stylesFile, io);
-    if ("exitCode" in loaded) return loaded.exitCode;
+    if ("exitCode" in loaded) return { exitCode: loaded.exitCode };
     styles = loaded.table;
   }
   let modeCards: ReadonlyMap<number, ScoringCard> | undefined;
   if (enhanced) {
     const built = await scoringCards(snapshot, metadataFiles, io, scoreSource, v.reference, styles);
-    if ("exitCode" in built) return built.exitCode;
+    if ("exitCode" in built) return { exitCode: built.exitCode };
     modeCards = new Map(built.cards.map((c) => [c.itemId ?? -1, c]));
     profile = withDetailedReference(profile, built.reference?.detailed);
+    reference = built.reference;
   } else if (styles) {
     // Baseline (or rating) scores with the style view: the enrichment supplies
     // only the attributes the boosts apply to.
     const loaded = await enrichedWithInference(snapshot, metadataFiles, io);
-    if ("exitCode" in loaded) return loaded.exitCode;
+    if ("exitCode" in loaded) return { exitCode: loaded.exitCode };
     const table = styles;
     modeCards = new Map(
       snapshot.players.map((p, i) => [
@@ -1427,14 +1551,12 @@ async function runOptimize(
     } catch (err) {
       if (solver === "highs") {
         io.stderr(`Cannot load the HiGHS solver: ${errorMessage(err)}\n`);
-        return EXIT_USAGE;
+        return { exitCode: EXIT_USAGE };
       }
       io.stderr(`HiGHS unavailable (${errorMessage(err)}); using branch-and-bound.\n`);
     }
   }
-  let lastProgress = Date.now();
-  const result = optimizeLineups({
-    cards,
+  const config: PreparedOptimization["config"] = {
     formations,
     scoringProfile: profile,
     scoreSource: scoreSource,
@@ -1443,8 +1565,6 @@ async function runOptimize(
       ...(chemistryWeight === undefined ? {} : { chemistryWeight }),
     },
     minChemistry: optionalCount(v["min-chemistry"], "--min-chemistry") ?? 0,
-    count: optionalCount(v.count, "--count") ?? 5,
-    minDifferentPlayers: optionalCount(v["min-different"], "--min-different") ?? 1,
     lockedItems: (v.lock ?? []).map((x) => itemIdArg(x, "--lock")),
     excludedItems: (v.exclude ?? []).map((x) => itemIdArg(x, "--exclude")),
     positionLocks,
@@ -1462,6 +1582,25 @@ async function runOptimize(
       observed: snapshot.completeness.observed,
       expectedTotal: snapshot.completeness.expectedTotal,
     },
+  };
+  return { snapshot, cards, config, scoreSource, reference, styles };
+}
+
+async function runOptimize(
+  v: OptimizeValues,
+  store: SnapshotStore,
+  json: boolean,
+  io: CliIO,
+): Promise<number> {
+  const prepared = await prepareOptimization(v, store, io);
+  if ("exitCode" in prepared) return prepared.exitCode;
+  const { snapshot, cards, config } = prepared;
+  let lastProgress = Date.now();
+  const result = optimizeLineups({
+    ...config,
+    cards,
+    count: optionalCount(v.count, "--count") ?? 5,
+    minDifferentPlayers: optionalCount(v["min-different"], "--min-different") ?? 1,
     onProgress: (p) => {
       if (json || Date.now() - lastProgress < 2000) return;
       lastProgress = Date.now();
@@ -1485,6 +1624,221 @@ async function runOptimize(
     default:
       return EXIT_IMPORT_ERRORS;
   }
+}
+
+// --- transfers (Phase 7A) --------------------------------------------------------
+
+interface TransferValues extends OptimizeValues {
+  readonly market?: string | undefined;
+  readonly budget?: string | undefined;
+  readonly "max-purchases"?: string | undefined;
+  readonly platform?: string | undefined;
+  readonly "max-price-age"?: string | undefined;
+  readonly stale?: string | undefined;
+  readonly frontier?: boolean | undefined;
+  readonly budgets?: string | undefined;
+  readonly "price-increase"?: string | undefined;
+  readonly "price-buffer"?: string | undefined;
+  readonly out?: string | undefined;
+  readonly size?: string | undefined;
+}
+
+function parsePlatform(value: string | undefined): MarketPlatform {
+  const p = value ?? "console";
+  if (!(MARKET_PLATFORMS as readonly string[]).includes(p))
+    throw new UsageError(`--platform must be ${MARKET_PLATFORMS.join(" or ")}.`);
+  return p as MarketPlatform;
+}
+
+async function runTransfersCommand(
+  v: TransferValues,
+  store: SnapshotStore,
+  json: boolean,
+  io: CliIO,
+): Promise<number> {
+  if (v.market === undefined) throw new UsageError("transfers needs --market <file>.");
+  const budget = optionalCount(v.budget, "--budget");
+  if (budget === undefined) throw new UsageError("transfers needs --budget <coins>.");
+  const maxPurchases = optionalCount(v["max-purchases"], "--max-purchases") ?? 3;
+  if (maxPurchases > 11) throw new UsageError("--max-purchases must be 0-11.");
+  if ((v.formation ?? []).length > 1)
+    throw new UsageError("transfers plans one formation: give at most one --formation.");
+  const platform = parsePlatform(v.platform);
+  const ageText = v["max-price-age"];
+  const maxPriceAgeHours = ageText === undefined ? DEFAULT_MAX_PRICE_AGE_HOURS : Number(ageText);
+  if (!Number.isFinite(maxPriceAgeHours) || maxPriceAgeHours <= 0)
+    throw new UsageError("--max-price-age must be a positive number of hours.");
+  const stale = v.stale ?? "flag";
+  if (stale !== "flag" && stale !== "exclude")
+    throw new UsageError('--stale must be "flag" or "exclude".');
+  const increaseText = v["price-increase"];
+  const increase = increaseText === undefined ? 0 : Number(increaseText);
+  if (!/^\d+(\.\d+)?$/.test(increaseText ?? "0") || increase > 500)
+    throw new UsageError("--price-increase must be a percentage from 0 to 500.");
+  const bufferText = v["price-buffer"] ?? "0";
+  if (!["0", "5", "10", "20"].includes(bufferText))
+    throw new UsageError("--price-buffer must be 0, 5, 10 or 20 (percent).");
+  const priceBuffer = Number(bufferText) / 100;
+  if (v.budgets !== undefined && v.frontier !== true)
+    throw new UsageError("--budgets applies only with --frontier.");
+  const frontierBudgets =
+    v.frontier === true
+      ? v.budgets === undefined
+        ? [...FRONTIER_BUDGETS, budget]
+        : v.budgets.split(",").map((b) => {
+            const n = parseNonNegativeInt(b.trim().replace(/_/g, ""));
+            if (n === undefined) throw new UsageError(`--budgets: "${b}" is not a whole number.`);
+            return n;
+          })
+      : null;
+
+  const prepared = await prepareOptimization(
+    { ...v, formation: v.formation && v.formation.length > 0 ? v.formation : ["4-3-3"] },
+    store,
+    io,
+  );
+  if ("exitCode" in prepared) return prepared.exitCode;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await io.readFile(v.market)) as unknown;
+  } catch (err) {
+    io.stderr(`Cannot read market file: ${errorMessage(err)}\n`);
+    return EXIT_USAGE;
+  }
+  const now = (io.now ?? (() => new Date()))().getTime();
+  const selected = selectMarket(
+    raw,
+    { platform, maxPriceAgeHours, stale, nowEpochMs: now },
+    {
+      resourceIds: new Set(prepared.snapshot.players.map((p) => p.resourceId)),
+      assetIds: new Set(prepared.snapshot.players.map((p) => p.assetId)),
+    },
+  );
+  if (!selected.ok) {
+    io.stderr(`Invalid market file:\n  ${selected.problems.slice(0, 10).join("\n  ")}\n`);
+    return EXIT_USAGE;
+  }
+  const market = selected.market;
+  const mode: ScoringMode = prepared.scoreSource === "rating" ? "baseline" : prepared.scoreSource;
+  const inferred =
+    mode === "enhanced-experimental" && prepared.reference
+      ? inferredPlayStyleMap(prepared.reference)
+      : undefined;
+  const marketCards = candidateOptimizerCards(market.accepted, {
+    mode,
+    ...(inferred ? { inferredPlayStyles: inferred } : {}),
+    ...(prepared.styles ? { chemistryStyles: prepared.styles } : {}),
+    priceFactor: 1 + increase / 100,
+    priceBuffer,
+  });
+  if (increase > 0)
+    io.stderr(`Every quoted price is raised by ${String(increase)}% (rounded up) for this run.\n`);
+  const timeMs = prepared.config.limits?.timeMs ?? 60_000;
+  const common = {
+    config: prepared.config,
+    owned: prepared.cards,
+    market: marketCards,
+    priceBuffer,
+  };
+  const run: TransferRun | FrontierRun = frontierBudgets
+    ? transferFrontier({ ...common, budgets: frontierBudgets, maxPurchases, timeMs })
+    : runTransferPlan({ ...common, budget: { coins: budget, maxPurchases }, timeMs });
+  const plans = run.kind === "plan" ? [run.plan] : run.rows.map((f) => f.plan);
+  if (json) {
+    io.stdout(
+      JSON.stringify(
+        {
+          snapshotId: prepared.snapshot.id,
+          market: {
+            synthetic: market.synthetic,
+            source: market.source,
+            platform: market.platform,
+            accepted: market.accepted.length,
+            stale: market.accepted.filter((a) => a.stale).length,
+            rejected: market.rejected,
+            otherPlatform: market.otherPlatform,
+            excludedStale: market.excludedStale,
+            alreadyOwned: market.alreadyOwned,
+          },
+          candidates: Object.fromEntries(
+            plans
+              .flatMap((pl) => pl.proposed?.slots ?? [])
+              .filter((sl) => sl.itemId < 0)
+              .map((sl) => [String(sl.itemId), market.accepted[-sl.itemId - 1]]),
+          ),
+          ...run,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+  } else {
+    const owned = new Map<number, OwnedPlayer>(prepared.snapshot.players.map((p) => [p.itemId, p]));
+    io.stdout(
+      run.kind === "plan"
+        ? formatTransfers(run, market, owned, maxPriceAgeHours)
+        : formatFrontier(run, market),
+    );
+  }
+  const status =
+    run.kind === "plan"
+      ? run.plan.status
+      : plans.every((pl) => pl.status === "optimal")
+        ? "optimal"
+        : plans.some((pl) => pl.proposed !== null)
+          ? "feasible"
+          : (plans[0]?.status ?? "no-solution-before-limit");
+  switch (status) {
+    case "optimal":
+    case "feasible":
+      return EXIT_OK;
+    case "invalid-request":
+      return EXIT_USAGE;
+    default:
+      return EXIT_IMPORT_ERRORS;
+  }
+}
+
+async function runMarketDemo(
+  v: TransferValues,
+  store: SnapshotStore,
+  json: boolean,
+  io: CliIO,
+): Promise<number> {
+  if (v.out === undefined) throw new UsageError("market-demo needs --out <file>.");
+  if (!io.writeFile) throw new UsageError("Writing files is not supported here.");
+  const size = optionalCount(v.size, "--size") ?? 500;
+  if (size < 1 || size > 20_000) throw new UsageError("--size must be 1-20000.");
+  const snapshot = await store.resolve(v.snapshot ?? "latest");
+  const seen = new Set<string>();
+  const affiliations = snapshot.players
+    .map((p) => p.affiliation)
+    .filter((a) => {
+      const k = `${String(a.clubId)}|${String(a.leagueId)}|${String(a.nationId)}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  const demo = generateDemoMarket({
+    seed: 27,
+    size,
+    nowEpochMs: (io.now ?? (() => new Date()))().getTime(),
+    platform: parsePlatform(v.platform),
+    affiliations,
+  });
+  await io.writeFile(v.out, JSON.stringify(demo, null, 2) + "\n");
+  const msg = {
+    out: v.out,
+    synthetic: true,
+    candidates: demo.candidates.length,
+    note: "DEMONSTRATION DATA: fictional players and generated prices.",
+  };
+  io.stdout(
+    json
+      ? JSON.stringify(msg, null, 2) + "\n"
+      : `Wrote ${String(msg.candidates)} synthetic demonstration candidates to ${v.out}.\n${msg.note}\n`,
+  );
+  return EXIT_OK;
 }
 
 // --- scoring --------------------------------------------------------------------

@@ -24,6 +24,16 @@
  * levels[k], which is valid because chemUB bounds the final chemistry and
  * nothing assumes scores rise with chemistry. Swap dominance must hold at
  * every pair of levels. The leaf evaluates each card at its exact chemistry.
+ *
+ * Transfers (Phase 7A, `budget` set): market cards carry a price (owned cards
+ * cost 0). A branch is pruned when its spend so far exceeds the budget or it
+ * has bought more than `maxPurchases` cards; prices are non-negative, so no
+ * completion can bring it back. Every bound above drops these constraints and
+ * so stays a valid upper bound, and swap dominance exchanges two placed cards
+ * (the same set, the same spend). With `spendFloor` the search instead finds
+ * the cheapest lineup (spend, then purchases) whose objective is at least the
+ * floor: a branch is pruned when its bound is below the floor or its spend so
+ * far already exceeds the cheapest found.
  */
 import { tierPoints } from "../chemistry/rules.js";
 import type { ChemistryRuleset, ClubAffiliations, Formation, Manager } from "../chemistry/types.js";
@@ -42,6 +52,9 @@ export interface CompiledCard {
   readonly leagueC: number; // own-league contribution (0 for every-league cards)
   readonly everyC: number; // every-league contribution
   readonly full: boolean; // full chemistry in position
+  /** Purchase price in coins (market candidates); 0 for owned cards. */
+  readonly cost: number;
+  readonly market: boolean;
 }
 
 export interface CompiledProblem {
@@ -99,6 +112,8 @@ export interface CompileInput {
     readonly scoreFor: (position: string) => number | null;
     /** Chemistry-adjusted objective: scores at chemistry 0-3 for a position (null when ineligible). */
     readonly levelsFor?: (position: string) => readonly number[] | null;
+    /** Market candidates only: the purchase price in coins. */
+    readonly cost?: number;
   }[];
   /** Build `levels` from `levelsFor` (chemistry-adjusted objective). */
   readonly adjusted?: boolean;
@@ -135,6 +150,8 @@ export function compile(input: CompileInput): CompiledProblem {
     leagueC: c.contributions.league,
     everyC: c.contributions.every,
     full: c.contributions.full,
+    cost: c.cost ?? 0,
+    market: c.cost !== undefined,
   }));
   const slots = input.formation.slots.map((s) => ({ id: s.id, position: s.position }));
   const score = input.cards.map((c) =>
@@ -247,6 +264,32 @@ export function setChemistry(
   return { total: perMember.reduce((a, b) => a + b, 0), perMember };
 }
 
+/** Spend of a lineup: coins on market cards and the number bought. */
+export function spendOf(
+  p: CompiledProblem,
+  members: readonly number[],
+): { coins: number; purchases: number } {
+  let coins = 0;
+  let purchases = 0;
+  for (const ci of members) {
+    const c = p.cards[ci];
+    if (c?.market) {
+      coins += c.cost;
+      purchases++;
+    }
+  }
+  return { coins, purchases };
+}
+
+/**
+ * Lexicographic spend key: coins first, then purchases. Prices are whole
+ * coins and a lineup buys at most 11 cards, so 12 × coins + purchases orders
+ * exactly by coins and then by purchases.
+ */
+export function spendKey(s: { coins: number; purchases: number }): number {
+  return 12 * s.coins + s.purchases;
+}
+
 /** A card's score in a slot at individual chemistry `chem` (the plain score without levels). */
 export function scoreAt(p: CompiledProblem, ci: number, si: number, chem: number): number {
   const table = p.levels ? p.levels[chem > 3 ? 3 : chem < 0 ? 0 : chem] : p.score;
@@ -303,6 +346,18 @@ export interface SearchOptions {
   readonly initial?: SearchSolution | null;
   /** Keep the best `keep` distinct lineups (by card set) in one pass (default 1). */
   readonly keep?: number;
+  /** Transfers: at most `coins` spent on, and `maxPurchases` of, market cards. */
+  readonly budget?: TransferBudget;
+  /**
+   * Transfers, second pass: keep only lineups with objective ≥ spendFloor and
+   * return the cheapest (spend key, then higher objective, then item IDs). keep = 1.
+   */
+  readonly spendFloor?: number;
+}
+
+export interface TransferBudget {
+  readonly coins: number;
+  readonly maxPurchases: number;
 }
 
 export interface SearchSolution {
@@ -482,6 +537,11 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
   const memLeague = new Float64Array(p.dims.leagues);
   const memNation = new Float64Array(p.dims.nations);
   let everyAmt = 0;
+  // Transfers: coins spent and cards bought by the current partial lineup.
+  let spentCoins = 0;
+  let bought = 0;
+  const budget = o.budget;
+  const floor = o.spendFloor;
   for (const c of p.cards) {
     if (c.club >= 0) availClub[c.club] = (availClub[c.club] ?? 0) + 1;
     if (c.league >= 0) availLeague[c.league] = (availLeague[c.league] ?? 0) + 1;
@@ -509,6 +569,10 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
     const c = p.cards[ci];
     if (!c) return;
     usedItem[ci] = sign > 0 ? 1 : 0;
+    if (c.market) {
+      spentCoins += sign * c.cost;
+      bought += sign;
+    }
     if (c.full) {
       fullAssigned += sign;
       availFull -= sign;
@@ -580,9 +644,19 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
   };
   const lockedByPosition = new Set(o.positionLocks.values());
 
+  /** Still affordable with the coins and purchases left (owned cards always are). */
+  const affordable = (c: CompiledCard): boolean =>
+    budget === undefined ||
+    !c.market ||
+    (spentCoins + c.cost <= budget.coins && bought + 1 <= budget.maxPurchases);
   const usable = (ci: number): boolean => {
     const c = p.cards[ci];
-    return c !== undefined && usedItem[ci] === 0 && (usedAsset.get(c.assetId) ?? 0) === 0;
+    return (
+      c !== undefined &&
+      usedItem[ci] === 0 &&
+      (usedAsset.get(c.assetId) ?? 0) === 0 &&
+      affordable(c)
+    );
   };
 
   // Joint chemistry bound (see docs/lineup-optimization.md, "Bounds"): every
@@ -781,9 +855,17 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
   const top: { sol: SearchSolution; key: string }[] = o.initial
     ? [{ sol: o.initial, key: tieKey(p, o.initial.assignment) }]
     : [];
-  /** Objective a new solution must reach to matter, or null while fewer than `keep` are known. */
+  /**
+   * Objective a new solution must reach to matter, or null while fewer than
+   * `keep` are known. With a spend floor: the floor itself (spend decides among
+   * the lineups above it).
+   */
   const threshold = (): number | null =>
-    top.length < keep ? null : (top[keep - 1]?.sol.objective ?? null);
+    floor ?? (top.length < keep ? null : (top[keep - 1]?.sol.objective ?? null));
+  const spendKeyOf = (a: readonly number[]) => spendKey(spendOf(p, a));
+  /** Spend-floor pass: the cheapest lineup's spend key so far (Infinity before one). */
+  const cheapest = (): number =>
+    top[0] === undefined ? Infinity : spendKeyOf(top[0].sol.assignment);
   let nodes = 0;
   let termination: SearchOutcome["termination"] = "completed";
   const ctl = { stopped: false };
@@ -809,10 +891,29 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
       });
     }
     const objective = leafSum / nSlots + o.wc * chem;
-    const th = threshold();
-    if (th !== null && objective < th - EPS) return;
     const assignment = new Array<number>(nSlots);
     order.forEach((si, d) => (assignment[si] = members[d] ?? -1));
+    if (floor !== undefined) {
+      if (objective < floor) return;
+      const key = tieKey(p, assignment);
+      const current = top[0];
+      const mine = spendKeyOf(assignment);
+      if (current) {
+        const theirs = spendKeyOf(current.sol.assignment);
+        const better =
+          mine !== theirs
+            ? mine < theirs
+            : Math.abs(objective - current.sol.objective) > EPS
+              ? objective > current.sol.objective
+              : key < current.key;
+        if (!better) return;
+      }
+      top.length = 0;
+      top.push({ sol: { assignment, objective, scoreSum: leafSum, chemistry: chem }, key });
+      return;
+    }
+    const th = threshold();
+    if (th !== null && objective < th - EPS) return;
     const key = tieKey(p, assignment);
     const existing = top.findIndex((t) => t.key === key);
     if (existing >= 0) {
@@ -862,6 +963,9 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
       if (!(lockEligibleSlots.get(ci) ?? []).some((si) => order.indexOf(si) >= depth)) return;
     }
     if (unplacedLocks > rem) return;
+    // Spend-floor pass: no completion of a costlier partial lineup can be cheapest.
+    if (floor !== undefined && spendKey({ coins: spentCoins, purchases: bought }) > cheapest())
+      return;
     // Diversity: impossible to differ enough from a forbidden set.
     for (const mask of forbiddenMasks) {
       let diff = 0;

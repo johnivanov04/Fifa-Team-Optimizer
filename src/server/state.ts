@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { ScoringReferenceSchema, type ScoringReference } from "../enrichment/scoringReference.js";
 import type { ScoringMode } from "../scoring/types.js";
+import type { TransferRun } from "../transfers/plan.js";
 import type { StylePolicy } from "../scoring/styleRecommendations.js";
 import { ChemistryStyleTableSchema, type ChemistryStyleTable } from "../scoring/chemistryStyles.js";
 import type {
@@ -21,10 +22,13 @@ import type {
   ProfileDto,
   RecentOptimizationDto,
   SavedSquadDto,
+  TransferViewDto,
 } from "./api.js";
 
 export const DEFAULT_BUDGETS = { quick: 3_000, standard: 10_000, thorough: 30_000 } as const;
 export const MAX_BUDGET_MS = 120_000;
+/** Transfer budget frontiers solve many budgets in one job, so they may run longer. */
+export const MAX_FRONTIER_MS = 600_000;
 export const MIN_BUDGET_MS = 1_000;
 
 export const DEFAULT_PREFERENCES: PreferencesDto = {
@@ -132,6 +136,18 @@ export function isValidResultId(id: string): boolean {
   return RESULT_ID.test(id);
 }
 
+/** Local market dataset, relative to the data directory (git-ignored like all of it). */
+export const MARKET_FILE = "market/market.json";
+
+/** A saved hypothetical transfer plan: the full view at the time, never applied to the club. */
+export interface StoredTransferPlan {
+  readonly id: string;
+  readonly name: string;
+  readonly savedAt: string;
+  readonly hypothetical: true;
+  readonly view: TransferViewDto<TransferRun>;
+}
+
 /** Completed results kept on disk (oldest are pruned). */
 export const RESULTS_KEPT = 30;
 
@@ -141,6 +157,8 @@ export class AppState {
   readonly #resultsDir: string;
   readonly #referencesDir: string;
   readonly #stylesDir: string;
+  readonly #plansDir: string;
+  readonly #marketFile: string;
 
   constructor(dataDir: string) {
     this.#dir = join(dataDir, "app");
@@ -148,6 +166,81 @@ export class AppState {
     this.#resultsDir = join(this.#dir, "results");
     this.#referencesDir = join(this.#dir, "scoring-references");
     this.#stylesDir = join(this.#dir, "chemistry-styles");
+    this.#plansDir = join(this.#dir, "transfer-plans");
+    this.#marketFile = join(dataDir, MARKET_FILE);
+  }
+
+  // --- transfer market and hypothetical plans (Phase 7A) ----------------------------
+
+  /** The local market dataset as stored (unvalidated): missing, unreadable JSON, or data. */
+  async market(): Promise<
+    | { readonly state: "missing" }
+    | { readonly state: "invalid" }
+    | { readonly state: "ok"; readonly data: unknown }
+  > {
+    let text: string;
+    try {
+      text = await readFile(this.#marketFile, "utf8");
+    } catch {
+      return { state: "missing" };
+    }
+    try {
+      return { state: "ok", data: JSON.parse(text) as unknown };
+    } catch {
+      return { state: "invalid" };
+    }
+  }
+
+  async saveMarket(data: unknown): Promise<void> {
+    await this.#writeJson(this.#marketFile, data);
+  }
+
+  /**
+   * Saved transfer plans: hypothetical, kept apart from snapshots, results and
+   * squads. Saving one never changes the owned club.
+   */
+  async saveTransferPlan(p: StoredTransferPlan): Promise<void> {
+    if (!isValidSquadId(p.id)) throw new Error("Invalid plan id.");
+    await this.#writeJson(join(this.#plansDir, `${p.id}.json`), p);
+  }
+
+  async getTransferPlan(id: string): Promise<StoredTransferPlan | null> {
+    if (!isValidSquadId(id)) return null;
+    const data = await this.#readJson(join(this.#plansDir, `${id}.json`));
+    if (typeof data !== "object" || data === null) return null;
+    // Checked on the raw file: only a record marked hypothetical is ever served.
+    const raw = data as {
+      id?: unknown;
+      hypothetical?: unknown;
+      view?: { run?: { kind?: unknown } };
+    };
+    return raw.id === id && raw.hypothetical === true && raw.view?.run?.kind === "plan"
+      ? (data as StoredTransferPlan)
+      : null;
+  }
+
+  /** Newest first. */
+  async listTransferPlans(): Promise<StoredTransferPlan[]> {
+    let names: string[];
+    try {
+      names = await readdir(this.#plansDir);
+    } catch {
+      return [];
+    }
+    const out: StoredTransferPlan[] = [];
+    for (const n of names) {
+      const id = n.replace(/\.json$/, "");
+      if (!n.endsWith(".json") || !isValidSquadId(id)) continue;
+      const p = await this.getTransferPlan(id);
+      if (p) out.push(p);
+    }
+    return out.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  }
+
+  async deleteTransferPlan(id: string): Promise<boolean> {
+    if (!(await this.getTransferPlan(id))) return false;
+    await rm(join(this.#plansDir, `${id}.json`), { force: true });
+    return true;
   }
 
   /**

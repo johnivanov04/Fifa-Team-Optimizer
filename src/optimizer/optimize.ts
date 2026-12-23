@@ -28,6 +28,8 @@ import {
   type CompiledProblem,
   type SearchSolution,
   setChemistry,
+  spendKey,
+  spendOf,
 } from "./search.js";
 import { localSearch } from "./heuristic.js";
 import { slotStyleAdjustment, summarizeStyles } from "./styleSummary.js";
@@ -196,6 +198,41 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
       problems.push("Optimizing chemistry styles needs the chemistry-style table.");
   } else if ((req.stylePolicy ?? "equipped") !== "equipped") {
     problems.push("Optimizing chemistry styles applies only to the chemistry-adjusted objective.");
+  }
+  // Transfers (Phase 7A).
+  const market = req.cards.filter((c) => c.purchase !== undefined);
+  if (market.length > 0 && req.budget === undefined)
+    problems.push("Market candidates need a budget.");
+  for (const c of market) {
+    const price = c.purchase?.price ?? NaN;
+    if (!Number.isInteger(price) || price <= 0)
+      problems.push(
+        `Market candidate ${String(c.itemId)} needs a positive whole price in coins (an unknown price is never 0).`,
+      );
+    const quoted = c.purchase?.quoted;
+    if (quoted !== undefined && (!Number.isInteger(quoted) || quoted <= 0 || quoted > price))
+      problems.push(
+        `Market candidate ${String(c.itemId)} has an invalid quoted price (it must be a positive whole number no larger than the budgeted price).`,
+      );
+    if (c.itemId >= 0)
+      problems.push(
+        `Market candidate ${String(c.itemId)} must use a negative solver key, never an item ID.`,
+      );
+  }
+  for (const c of req.cards)
+    if (c.purchase === undefined && c.itemId < 0)
+      problems.push(`Owned card ${String(c.itemId)} has a negative item ID.`);
+  if (req.budget !== undefined) {
+    const { coins, maxPurchases } = req.budget;
+    if (!Number.isInteger(coins) || coins < 0)
+      problems.push("The budget must be a whole, non-negative number of coins.");
+    if (!Number.isInteger(maxPurchases) || maxPurchases < 0 || maxPurchases > 11)
+      problems.push("Maximum purchases must be an integer from 0 to 11.");
+  }
+  if (req.spendFloor !== undefined) {
+    if (req.budget === undefined) problems.push("A spend floor needs a budget.");
+    if (!Number.isFinite(req.spendFloor)) problems.push("The spend floor must be a number.");
+    if (count !== 1) problems.push("A spend floor returns one lineup (count 1).");
   }
   if (req.formations.length === 0) problems.push("No formation selected.");
   const solverChoice = req.solver ?? "auto";
@@ -380,6 +417,7 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
         leagueId: c.chemistry.leagueId,
         nationId: c.chemistry.nationId,
         contributions: contributions(c, req.ruleset),
+        ...(c.purchase ? { cost: c.purchase.price } : {}),
         scoreFor: (pos) => scoreFor(c, pos),
         ...(adjusted ? { levelsFor: (pos: string) => levelsFor(c, pos) } : {}),
       })),
@@ -388,13 +426,18 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
       affiliations: req.affiliations ?? [],
       manager,
     });
+    const compileMs = Date.now() - t0;
     const stat = (
-      partial: Omit<SearchStats, "formationId" | "manager" | "candidates" | "runtimeMs">,
+      partial: Omit<
+        SearchStats,
+        "formationId" | "manager" | "candidates" | "runtimeMs" | "compileMs"
+      >,
     ): SearchStats => ({
       formationId: formation.id,
       manager,
       candidates: new Set(problem.candidates.flat()).size,
       runtimeMs: Date.now() - t0,
+      compileMs,
       ...partial,
     });
 
@@ -458,13 +501,24 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
     }
 
     const deadline = t0 + (totalBudget - (Date.now() - started)) / (combos.length - comboIndex);
-    const common = { wc, minChemistry: minChem, lockedCards, positionLocks, minDifferent: minDiff };
-    const heuristicStart = (forbidden: Set<number>[]) =>
-      localSearch(problem, {
+    const common = {
+      wc,
+      minChemistry: minChem,
+      lockedCards,
+      positionLocks,
+      minDifferent: minDiff,
+      ...(req.budget ? { budget: req.budget } : {}),
+      ...(req.spendFloor !== undefined ? { spendFloor: req.spendFloor } : {}),
+    };
+    const heuristicStart = (forbidden: Set<number>[]) => {
+      const sol = localSearch(problem, {
         ...common,
         forbidden,
         deadline: Math.min(deadline, Date.now() + Math.max(100, (deadline - Date.now()) * 0.1)),
       });
+      // The spend pass starts only from a lineup that reaches the floor.
+      return sol && req.spendFloor !== undefined && sol.objective < req.spendFloor ? null : sol;
+    };
     interface Acc {
       used: SolverUsed;
       nodes: number;
@@ -500,6 +554,12 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
       for (const ci of lockedCards) if (!ids.has(ci)) return false;
       if (forbidden.some((f) => sol.assignment.filter((ci) => !f.has(ci)).length < minDiff))
         return false;
+      if (req.budget) {
+        const spend = spendOf(problem, sol.assignment);
+        if (spend.coins > req.budget.coins || spend.purchases > req.budget.maxPurchases)
+          return false;
+      }
+      if (req.spendFloor !== undefined && sol.objective < req.spendFloor) return false;
       return setChemistry(problem, sol.assignment).total >= minChem;
     };
 
@@ -674,10 +734,15 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
   // deterministic and lists proven alternatives before any found at a limit;
   // within one search that order already breaks ties by item IDs.
   const order = new Map(found.map((f, i) => [f, i]));
+  // Spend pass: the cheapest lineup over the floor first (any formation or manager).
+  const spendRank = (f: (typeof found)[number]) =>
+    req.spendFloor === undefined ? 0 : spendKey(spendOf(f.problem, f.sol.assignment));
   const sorted = [...found].sort((a, b) =>
-    Math.abs(a.sol.objective - b.sol.objective) > EPS
-      ? b.sol.objective - a.sol.objective
-      : (order.get(a) ?? 0) - (order.get(b) ?? 0),
+    spendRank(a) !== spendRank(b)
+      ? spendRank(a) - spendRank(b)
+      : Math.abs(a.sol.objective - b.sol.objective) > EPS
+        ? b.sol.objective - a.sol.objective
+        : (order.get(a) ?? 0) - (order.get(b) ?? 0),
   );
   const accepted: typeof found = [];
   for (const f of sorted) {
@@ -843,10 +908,13 @@ function buildLineup(
     const positionalRank = 1 + eligibleScores.filter((v) => v > s + EPS).length;
     // Strongest positional alternative not already in the XI, with squad effects recalculated.
     let alternative: AlternativeComparison | null = null;
+    // Owned alternatives only: a market candidate is a purchase, not a swap.
     const alt = pool
       .filter(
         (c) =>
-          !inLineup.has(c.itemId) && !(assetsInLineup.has(c.assetId) && c.assetId !== card.assetId),
+          c.purchase === undefined &&
+          !inLineup.has(c.itemId) &&
+          !(assetsInLineup.has(c.assetId) && c.assetId !== card.assetId),
       )
       .map((c) => ({ c, v: scoreFor(c, slot.position) }))
       .filter((x): x is { c: OptimizerCard; v: number } => x.v !== null)
@@ -957,6 +1025,14 @@ function buildLineup(
           styleSummary: req.chemistryStyles
             ? summarizeStyles(req.stylePolicy ?? "equipped", slots)
             : null,
+        }
+      : {}),
+    ...(req.budget
+      ? {
+          spend: {
+            coins: cards.reduce((n, c) => n + (c.purchase?.price ?? 0), 0),
+            purchases: cards.filter((c) => c.purchase !== undefined).length,
+          },
         }
       : {}),
     optimality: complete ? "optimal" : "feasible",

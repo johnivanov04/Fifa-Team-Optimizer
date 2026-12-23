@@ -130,11 +130,20 @@ export interface BruteOptions {
    * keep the best: the "optimize" style policy, by explicit enumeration.
    */
   optimizeStyles?: ChemistryStyleTable;
+  /** Transfers: cards with `purchase` cost their price; sets over the budget are dropped. */
+  budget?: { coins: number; maxPurchases: number };
 }
 
 export interface BruteResult {
-  /** Best objective per distinct card set, best first. */
-  sets: { ids: string; objective: number; chemistry: number; mean: number }[];
+  /** Best objective per distinct card set, best first (spend: market coins and purchases). */
+  sets: {
+    ids: string;
+    objective: number;
+    chemistry: number;
+    mean: number;
+    coins: number;
+    purchases: number;
+  }[];
 }
 
 /** Exhaustive reference: every assignment, scored independently. */
@@ -150,7 +159,10 @@ export function bruteForce(
     if (o.scoreSource === "rating") return c.rating;
     return scorePlayer(c.scoring, pos as ScoringPosition, BALANCED).baselineScore;
   };
-  const best = new Map<string, { objective: number; chemistry: number; mean: number }>();
+  const best = new Map<
+    string,
+    { objective: number; chemistry: number; mean: number; coins: number; purchases: number }
+  >();
   const chosen: OptimizerCard[] = [];
   const rec = (i: number, sum: number) => {
     if (i === slots.length) {
@@ -172,6 +184,9 @@ export function bruteForce(
       });
       const chem = result.total;
       if (chem < (o.minChemistry ?? 0)) return;
+      const bought = chosen.filter((c) => c.purchase !== undefined);
+      const coins = bought.reduce((n, c) => n + (c.purchase?.price ?? 0), 0);
+      if (o.budget && (coins > o.budget.coins || bought.length > o.budget.maxPurchases)) return;
       let total = sum;
       if (o.adjusted) {
         const mode = o.adjusted;
@@ -199,7 +214,8 @@ export function bruteForce(
       const objective = mean + o.wc * chem;
       const key = [...ids].sort((x, y) => x - y).join(",");
       const prev = best.get(key);
-      if (!prev || objective > prev.objective) best.set(key, { objective, chemistry: chem, mean });
+      if (!prev || objective > prev.objective)
+        best.set(key, { objective, chemistry: chem, mean, coins, purchases: bought.length });
       return;
     }
     const slot = slots[i];

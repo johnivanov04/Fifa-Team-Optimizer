@@ -150,6 +150,23 @@ function routes(app: App): Route[] {
     r("POST", "/api/results/:id/inspect", async ({ params, body }) =>
       json(await app.inspectResult(p(params), await body())),
     ),
+    // Transfers (Phase 7A): offline, against the local market file only.
+    r("GET", "/api/transfers/market", async ({ query }) => json(await app.marketSummary(query))),
+    r("POST", "/api/transfers/demo-market", async ({ body }) =>
+      json(await app.demoMarket(await body()), 201),
+    ),
+    r("POST", "/api/transfers", async ({ body }) => json(await app.transfers(await body()), 202)),
+    r("GET", "/api/transfer-plans", async () => json(await app.transferPlans())),
+    r("POST", "/api/transfer-plans", async ({ body }) =>
+      json(await app.saveTransferPlan(await body()), 201),
+    ),
+    r("GET", "/api/transfer-plans/:id", async ({ params }) =>
+      json(await app.transferPlan(p(params))),
+    ),
+    r("DELETE", "/api/transfer-plans/:id", async ({ params }) => {
+      await app.deleteTransferPlan(p(params));
+      return { kind: "empty" };
+    }),
     r("GET", "/api/squads", async () => json(await app.squads())),
     r("POST", "/api/squads", async ({ body }) => json(await app.saveSquad(await body()), 201)),
     r("GET", "/api/squads/:id", async ({ params }) => json(await app.squad(p(params)))),

@@ -8,3 +8,4 @@ export type {
   SearchStats,
 } from "../../src/optimizer/types.js";
 export type { Manager } from "../../src/chemistry/types.js";
+export type { FrontierRun, TransferRun } from "../../src/transfers/plan.js";

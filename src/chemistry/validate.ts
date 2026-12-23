@@ -27,7 +27,8 @@ export type LineupIssueCode =
   | "LOAN_STATUS_UNKNOWN"
   | "PLAYER_NOT_FOUND"
   /** A manually observed record: ownership, duplicates and loans cannot be checked. */
-  | "OBSERVED_RECORD";
+  | "OBSERVED_RECORD"
+  | "MARKET_CANDIDATE";
 
 export interface LineupIssue {
   readonly code: LineupIssueCode;
@@ -103,7 +104,24 @@ export function validateLineup(
   ];
   const byItem = new Map<number, string>();
   const byAsset = new Map<number, { itemId: number; where: string }>();
+  const marketAssets = new Map<number, string>();
   for (const { card, where } of squad) {
+    if (card.origin === "market" && card.assetId !== null) {
+      // A hypothetical purchase: no owned item, but its player identity is known.
+      warn(
+        "MARKET_CANDIDATE",
+        `${where}: hypothetical purchase (market candidate), not an owned card; loan status does not apply.`,
+      );
+      const owned = byAsset.get(card.assetId);
+      const bought = marketAssets.get(card.assetId);
+      if (owned || bought !== undefined)
+        err(
+          "DUPLICATE_PLAYER",
+          `${owned ? `Item ${String(owned.itemId)} (${owned.where})` : `The candidate in ${bought ?? "?"}`} and the candidate in ${where} are versions of the same player; a squad may contain only one.`,
+        );
+      else marketAssets.set(card.assetId, where);
+      continue;
+    }
     if (card.itemId === null || card.assetId === null) {
       warn(
         "OBSERVED_RECORD",
@@ -121,7 +139,14 @@ export function validateLineup(
     }
     byItem.set(card.itemId, where);
     const other = byAsset.get(card.assetId);
-    if (other) {
+    const candidate = marketAssets.get(card.assetId);
+    if (candidate !== undefined) {
+      err(
+        "DUPLICATE_PLAYER",
+        `Item ${String(card.itemId)} (${where}) and the candidate in ${candidate} are versions of the same player; a squad may contain only one.`,
+        { itemId: card.itemId },
+      );
+    } else if (other) {
       err(
         "DUPLICATE_PLAYER",
         `Items ${String(other.itemId)} (${other.where}) and ${String(card.itemId)} (${where}) are versions ` +
