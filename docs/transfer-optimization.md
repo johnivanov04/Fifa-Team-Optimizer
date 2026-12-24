@@ -5,10 +5,18 @@ supplied list of market candidates should I buy so that my best starting XI
 improves the most?_ It is **offline and hypothetical**: it reads a local market
 file, buys and sells nothing, and never changes the owned-card snapshot.
 
-Only **synthetic demonstration data** exists so far. `market-demo` (CLI) and
-"Generate demonstration market" (web) write fictional players ("Demo Player
-12") with generated prices; every screen and report that shows them says so.
-No real market data is downloaded, scraped or bundled.
+There are two local markets, chosen explicitly and never mixed in one search:
+
+- **Demonstration market** (`data/market/market.json`): `market-demo` (CLI)
+  and "Generate demonstration market" (web) write fictional players ("Demo
+  Player 12") with generated prices; every screen and report says so.
+- **Imported real market** (`data/market/datafluxor/market.json`, Phase 7B-A):
+  real card versions with quoted console and PC prices, retrieved by the CLI
+  from DataFluxor in a bounded, approved import. See
+  [Real market data](#real-market-data-phase-7b-a). The web app reads it and
+  never contacts the provider.
+
+Nothing is scraped, and no market data is bundled or committed.
 
 ## Market candidates
 
@@ -262,17 +270,128 @@ All optimize options apply except multi-formation and multi-lineup options, incl
 
 In the web app, open **Transfers**.
 
-## Requirements for real market data
+## Real market data (Phase 7B-A)
 
-Before any real prices or candidates are used:
+**Permission.** A later written update from DataFluxor (recorded locally,
+with the license configuration) permits retrieving transfer candidates,
+paging and filtering the catalogue through documented endpoints, and caching
+and refreshing console and PC prices, for personal and commercial use. Raw
+data and API access may not be resold, sublicensed or given to third
+parties; keys stay server-side; quotas may not be circumvented; use must
+comply with EA's terms. DataFluxor is not affiliated with EA and does not
+disclose how it collects data, so this is **not** authorization from EA and
+does not settle upstream data rights. The local configuration enables the
+`market-candidates` and `market-prices` scopes only: no full catalogue import
+(`catalogue-mirror`), no price refresh endpoint, no artwork.
 
-1. **A licensed source.** The licence must explicitly allow storing and displaying the prices. The DataFluxor licence recorded locally covers club-scoped metadata only, not market data or catalogue downloads. No scraping.
-2. **Exact identities.** Each candidate must match a card version exactly, by `resourceId` and `assetId`.
-3. **Metadata that passes the same face-consistency check as owned cards.**
-4. **Prices per platform,** each with a real observation time and the platform it was quoted for.
-5. **A freshness policy suited to how fast prices move.**
-6. **Trustworthy provenance and classifications:**
-   - the provenance must name the real source;
-   - provider classification claims stay inactive until they're declared;
-   - known chemistry styles on listings must be recorded honestly.
-7. **Wording.** Prices remain quotes: tax, availability and price movement mean a plan can't promise a purchase price.
+**Import** (`fc27-club datafluxor-market-import`, CLI only):
+
+- `--dry-run` prints the planned requests; a live run needs the license
+  scopes, the persistent request ledger, `DATAFLUXOR_API_KEY` and
+  `--approve-requests` covering the plan's hard maximum.
+- The pilot plan: one page (100 cards, details included, console-priced,
+  at most 250,000 coins) per position (GK, CB, LB, RB, CM, LW, RW, ST, with
+  alternative positions included), per chemistry league (`--leagues`), and
+  one cheapest-first page of 87+ cards; then at most 2 console and 1 PC
+  price requests of 500 EA ids. Hard maximum 15 requests.
+- Requests go through the one HTTP transport: documented paths only,
+  sequential, at least 3.5 s apart, never retried, counted in the ledger
+  before they are sent, stopped by any error, authentication or rate-limit
+  response, unexpected credit cost, or schema mismatch.
+- Saved responses (`data/datafluxor/market-responses/<import>/`) keep no
+  image or asset fields. `--from-saved <dir>` rebuilds the market from them
+  without a request, reproducing the same dataset.
+- Each import is archived (`data/market/datafluxor/imports/<import>.json` and
+  `.report.json`). The current market is replaced only by a complete import
+  with at least one candidate; an interrupted one is kept as `.partial.json`.
+
+**Normalization rules** (`src/transfers/datafluxorMarket.ts`):
+
+| Field           | Rule                                                                                                                                                                                                                                                                                                                                                                              |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Identity        | EA item id (card version) and base player id, both required. Replaced club-move copies and cards the provider marks as not in game are rejected. The same EA id returned with a different provider card, player or rating is a conflict and rejected. The provider's card id is kept only as provenance.                                                                          |
+| Positions       | List records carry only the main position. A card returned by a single-position query with alternative positions included (`pos=X&alt=1`) is eligible at X by that documented filter. Nothing else is assumed: `positionsEvidence` is `primary-only` or `primary-and-filter`. Goalkeepers stay GK only.                                                                           |
+| Attributes      | Face attributes are required. Detailed attributes are kept only when they reproduce the face attributes (the owned-card check); otherwise they are left out and the card is scored like one without detail.                                                                                                                                                                       |
+| PlayStyles      | Kept as the provider's names, never turned into EA codes. Scored only in experimental mode, only for names the frozen reference maps to exactly one code (as inferred).                                                                                                                                                                                                           |
+| Classification  | The provider's card group is recorded as a provider claim. Chemistry treats every purchase as a standard card (provisional) until its type is declared.                                                                                                                                                                                                                           |
+| Chemistry style | Listings record none, so `chemistryStyleId` is null (unknown); the equipped-style policy gives no boosts, and no consumable is in any price.                                                                                                                                                                                                                                      |
+| Prices          | One candidate per platform. The dedicated price endpoint is preferred (it must name the same provider card), then the list record's per-market quote, then its summary price; the source is recorded. Zero ("nothing listed"), pending, no-market and missing prices are unknown, never 0. The observation time is the quote's own (`observed_at`), so ages are computed from it. |
+
+**Optimization.** `transfers --market data/market/datafluxor/market.json`
+(CLI) or "Market data: Imported real market" (web). A real market rejects
+synthetic candidates and the demonstration market rejects provider
+candidates; neither file stands in for the other. A real card version the
+user already owns is "already owned", not a purchase; other versions of an
+owned player remain available (one version per player still applies).
+Results and saved plans record the market kind, the import id and time, and
+every purchase's quote and observation time, so a saved plan can be
+reproduced. Recommendations are **preliminary**: the candidates are a sample,
+the club data is partial (a suggestion may be a player already owned outside
+the imported cards), and "optimal" applies only to the supplied candidates.
+
+## Market data quality (Phase 7B-A2)
+
+An offline audit of the cached pilot responses against the documented schema
+(OpenAPI 1.4.0) found no adapter misreading. The platform mapping (`ps` →
+console), units (coins), `0` = nothing listed, and observation times were
+read correctly. The suspicious quotes are **provider-supplied values**: what
+the adapter lacked was a check of each players-list price against the
+provider's own per-card evidence. Nothing is corrected or re-priced; an
+unsupported quote is rejected with its reason.
+
+**Two kinds of observation.** Each price item says where its price comes from
+(`price_source`): `card` is the provider's latest per-card read of the card's
+own listings (with `listings` and the EA price range `price_range_min` /
+`price_range_max`); `list` is a newer players-list price, which carries no
+listings or range of its own. The adapter records `price.exact` (true for a
+per-card read) and the card's latest per-card read (`price.perCardRead`).
+
+**Rejected quotes** (`quoteSupport` in `src/transfers/market.ts`):
+
+| Problem                | Rule                                                                                                                                            |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list-without-listing` | A players-list price whose card's last per-card read found nothing listed or no EA price range (several were Icon and Hero cards at 750 coins). |
+| `list-outside-range`   | A players-list price outside the card's EA price range.                                                                                         |
+| `at-ea-maximum`        | A per-card read whose lowest listing sits at the EA maximum (`at_range_max`): the true price is unknown.                                        |
+
+**Quote policy** (`--quotes`, web "Quotes"): `per-card` (default for real
+markets) uses only per-card reads; a real quote without the flag is not
+assumed to be one. `any` (exploratory) also uses supported players-list
+prices. Per-card only gives fewer candidates (155 of the 643 console cards in
+the pilot); neither kind guarantees a purchase at the quoted price.
+
+**Freshness.** For a real market the defaults follow the provider's quote
+threshold: 15 minutes (`--max-price-age 0.25`), stale quotes excluded. The
+demonstration market keeps 24 hours, flagged. Quote ages are measured when a
+plan is made, from each quote's own observation time, which is reported apart
+from the import time. When nothing is fresh enough the CLI exits with code 3
+and the website shows why; neither switches to stale or demonstration prices.
+Offline research must say so: `--as-of <time>` measures ages at a recorded
+time and labels the result HISTORICAL; `--stale flag` or a longer threshold
+uses old quotes, flagged as stale. Saved plans keep their quotes and
+observation times.
+
+**Positions.** The extra positions come only from single-position queries
+with the documented `alt=1` ("also matches alternative positions"). Every
+owned card that appeared in such a page at a position other than its main one
+is eligible there in the EA export (18 of 18), and every owned card's provider
+main position matches EA's (46 of 46). League and price pages assign nothing.
+Cards seen only in those pages stay at their main position.
+
+**Special cards** (`--special`, web "Icon, Hero and promo cards"): provider
+labels are claims, so chemistry scores these cards as standard cards. That
+may overestimate or underestimate their chemistry. `exclude` leaves out every
+card whose provider label is not "standard"; no new chemistry rule is added.
+
+**Progress.** During the cheapest-plan stage, the solver's objective is an
+internal cost (−(12 × coins + purchases)). Progress now reports the spend of
+the cheapest plan found so far instead of showing that value as the best
+objective.
+
+## Requirements still open for real market data
+
+1. **Upstream rights.** DataFluxor's permission does not establish EA's rights or the provider's collection methods.
+2. **Alternative positions.** List records do not carry them; the single-card endpoint does (1 request per card).
+3. **Special card types.** Provider claims stay inactive until declared (`--special exclude` leaves them out).
+4. **Listing chemistry styles.** Not recorded by the provider.
+5. **Wording.** Prices remain quotes: tax, availability and price movement mean a plan can't promise a purchase price.

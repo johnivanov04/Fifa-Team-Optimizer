@@ -123,17 +123,23 @@ export const api = {
     call<InspectDto>("POST", `/api/results/${encodeURIComponent(id)}/inspect`, req),
   market: (p: {
     snapshotId: string | null;
+    market: string;
     platform: string;
     maxPriceAgeHours: number;
     stalePolicy: string;
+    quoteQuality: string;
+    specialPolicy: string;
   }) =>
     call<MarketSummaryDto>(
       "GET",
       `/api/transfers/market${q({
         snapshotId: p.snapshotId,
+        market: p.market,
         platform: p.platform,
         maxPriceAgeHours: String(p.maxPriceAgeHours),
         stalePolicy: p.stalePolicy,
+        quoteQuality: p.quoteQuality,
+        specialPolicy: p.specialPolicy,
       })}`,
     ),
   demoMarket: (req: { snapshotId: string | null; platform: string; size: number }) =>

@@ -65,6 +65,7 @@ import type {
   ChemistryStylesSummaryDto,
   PlayerStylesDto,
   MarketCandidateDto,
+  MarketKind,
   MarketSummaryDto,
   SavedTransferPlanDto,
   SavedTransferPlanSummaryDto,
@@ -121,8 +122,13 @@ import {
   candidateProfile,
   DEFAULT_MAX_PRICE_AGE_HOURS,
   MARKET_PLATFORMS,
+  QUOTE_QUALITIES,
+  REAL_MARKET_DEFAULTS,
   selectMarket,
+  SPECIAL_POLICIES,
   type AcceptedCandidate,
+  type QuoteQuality,
+  type SpecialPolicy,
   type MarketPlatform,
   type MarketSelection,
 } from "../transfers/market.js";
@@ -178,6 +184,42 @@ export const NO_CHEMISTRY_STYLES =
   "The chemistry-adjusted objective needs the local chemistry-style table (data/chemistry-styles.json, " +
   "created offline with `fc27-club chemistry-styles <saved response> --out data/chemistry-styles.json`). " +
   "Every other objective is unaffected.";
+
+/** Coverage and freshness of an imported real market's accepted candidates. */
+function realImportSummary(
+  raw: unknown,
+  m: MarketSelection,
+): NonNullable<MarketSummaryDto["realImport"]> {
+  const meta = typeof raw === "object" && raw !== null && "import" in raw ? raw.import : null;
+  const imp =
+    typeof meta === "object" && meta !== null
+      ? (meta as { importId?: unknown; importedAt?: unknown; requestsMade?: unknown })
+      : {};
+  const times = m.accepted.map((a) => a.candidate.price.observedAt).sort();
+  const priceSources: Record<string, number> = {};
+  for (const a of m.accepted) {
+    const k = a.candidate.price.source ?? "unrecorded";
+    priceSources[k] = (priceSources[k] ?? 0) + 1;
+  }
+  return {
+    importId: typeof imp.importId === "string" ? imp.importId : "unknown",
+    importedAt: typeof imp.importedAt === "string" ? imp.importedAt : "unknown",
+    requestsMade: typeof imp.requestsMade === "number" ? imp.requestsMade : 0,
+    oldestQuoteAt: times[0] ?? null,
+    newestQuoteAt: times[times.length - 1] ?? null,
+    priceSources,
+    listPriceOnly: m.accepted.filter((a) => a.candidate.price.exact === false).length,
+    primaryOnlyPositions: m.accepted.filter((a) => a.candidate.positionsEvidence === "primary-only")
+      .length,
+    withoutDetail: m.accepted.filter((a) => a.candidate.detailed === null).length,
+    // Icon, hero, and promo cards (whose type the provider's group does not settle).
+    providerSpecial: m.accepted.filter(
+      (a) =>
+        a.candidate.classification.basis === "provider" &&
+        a.candidate.classification.value !== "standard",
+    ).length,
+  };
+}
 
 function stylesSummary(t: ChemistryStyleTable): ChemistryStylesSummaryDto {
   return {
@@ -776,12 +818,28 @@ export class App {
   /** The local market dataset checked against the club and a policy (fail-closed). */
   async #market(
     snapshot: ClubSnapshot,
-    platform: MarketPlatform,
-    maxPriceAgeHours: number,
-    stale: "flag" | "exclude",
+    o: {
+      readonly kind: MarketKind;
+      readonly platform: MarketPlatform;
+      readonly maxPriceAgeHours: number;
+      readonly stale: "flag" | "exclude";
+      readonly quoteQuality: QuoteQuality;
+      readonly special: SpecialPolicy;
+    },
   ): Promise<{ summary: MarketSummaryDto; selection: MarketSelection | null }> {
+    const { kind, platform, maxPriceAgeHours, stale } = o;
+    const evaluatedAt = this.#now();
+    const policyFields = {
+      quoteQuality: o.quoteQuality,
+      specialPolicy: o.special,
+      evaluatedAt: evaluatedAt.toISOString(),
+    };
     const empty = (problem: string): { summary: MarketSummaryDto; selection: null } => ({
       summary: {
+        ...policyFields,
+        emptyReason: null,
+        kind,
+        realImport: null,
         available: false,
         problem,
         synthetic: false,
@@ -801,16 +859,25 @@ export class App {
       },
       selection: null,
     });
-    const stored = await this.state.market();
+    const stored = await this.state.market(kind);
     if (stored.state === "missing")
       return empty(
-        "No market data. Generate the demonstration market (fictional players and prices) to try transfers.",
+        kind === "real"
+          ? "No imported real market. Import one with the command-line tool (fc27-club datafluxor-market-import); the website never contacts the provider."
+          : "No market data. Generate the demonstration market (fictional players and prices) to try transfers.",
       );
     if (stored.state === "invalid") return empty("The local market file is not valid JSON.");
     const raw = stored.data;
     const r = selectMarket(
       raw,
-      { platform, maxPriceAgeHours, stale, nowEpochMs: this.#now().getTime() },
+      {
+        platform,
+        maxPriceAgeHours,
+        stale,
+        nowEpochMs: evaluatedAt.getTime(),
+        quoteQuality: o.quoteQuality,
+        special: o.special,
+      },
       {
         resourceIds: new Set(snapshot.players.map((p) => p.resourceId)),
         assetIds: new Set(snapshot.players.map((p) => p.assetId)),
@@ -819,6 +886,12 @@ export class App {
     if (!r.ok)
       return empty(`The local market file is invalid: ${r.problems.slice(0, 3).join("; ")}`);
     const m = r.market;
+    // Demonstration and real markets never stand in for each other.
+    if (kind === "demo" && !m.synthetic)
+      return empty("The demonstration market file does not hold demonstration data.");
+    if (kind === "real" && m.synthetic)
+      return empty("The real market file holds demonstration data; it is not used as real data.");
+    const realImport = kind === "real" ? realImportSummary(raw, m) : null;
     const generatedAt =
       typeof raw === "object" &&
       raw !== null &&
@@ -826,8 +899,31 @@ export class App {
       typeof raw.generatedAt === "string"
         ? raw.generatedAt
         : null;
+    const rejectedReasons: Record<string, number> = {};
+    for (const r of m.rejected)
+      for (const why of r.reasons) rejectedReasons[why] = (rejectedReasons[why] ?? 0) + 1;
+    const hoursText =
+      maxPriceAgeHours < 1
+        ? `${String(Math.round(maxPriceAgeHours * 60))} minutes`
+        : `${String(maxPriceAgeHours)} hours`;
+    const emptyReason =
+      kind === "real" && m.accepted.length === 0
+        ? `No usable real-market candidate on ${platform} under the current settings: ` +
+          `${String(m.excludedStale)} with quotes older than ${hoursText}, ` +
+          `${String(m.excludedInexact)} priced only by a players-list price, ` +
+          `${String(m.excludedSpecial)} with an unresolved special card type, ` +
+          `${String(m.rejected.length)} rejected, ${String(m.alreadyOwned.length)} already owned. ` +
+          "Nothing is planned: stale or demonstration prices are never used instead. Import fresh quotes with the command-line tool, or for offline research allow older quotes (they are labelled stale)."
+        : null;
     return {
       summary: {
+        ...policyFields,
+        emptyReason,
+        excludedInexact: m.excludedInexact,
+        excludedSpecial: m.excludedSpecial,
+        rejectedReasons,
+        kind,
+        realImport,
         available: true,
         problem: null,
         synthetic: m.synthetic,
@@ -839,6 +935,8 @@ export class App {
           m.rejected.length +
           m.otherPlatform +
           m.excludedStale +
+          m.excludedInexact +
+          m.excludedSpecial +
           m.alreadyOwned.length,
         accepted: m.accepted.length,
         staleAccepted: m.accepted.filter((a) => a.stale).length,
@@ -858,14 +956,38 @@ export class App {
     const platform = query.get("platform") ?? "console";
     if (!(MARKET_PLATFORMS as readonly string[]).includes(platform))
       throw new HttpError(400, "Unknown market platform.");
-    const hours = Number(query.get("maxPriceAgeHours") ?? DEFAULT_MAX_PRICE_AGE_HOURS);
-    if (!Number.isFinite(hours) || hours < 1 || hours > 24 * 365)
-      throw new HttpError(400, "maxPriceAgeHours must be between 1 and 8760.");
-    const stale = query.get("stalePolicy") ?? "flag";
+    const kind = query.get("market") ?? "demo";
+    if (kind !== "demo" && kind !== "real")
+      throw new HttpError(400, 'market must be "demo" or "real".');
+    // Each market has its own defaults: the provider's 15-minute freshness,
+    // stale quotes excluded and per-card reads only for a real market.
+    const real = kind === "real";
+    const hours = Number(
+      query.get("maxPriceAgeHours") ??
+        (real ? REAL_MARKET_DEFAULTS.maxPriceAgeHours : DEFAULT_MAX_PRICE_AGE_HOURS),
+    );
+    if (!Number.isFinite(hours) || hours < 1 / 60 || hours > 24 * 365)
+      throw new HttpError(400, "maxPriceAgeHours must be between 1 minute and 8760 hours.");
+    const stale = query.get("stalePolicy") ?? (real ? REAL_MARKET_DEFAULTS.stale : "flag");
     if (stale !== "flag" && stale !== "exclude")
       throw new HttpError(400, 'stalePolicy must be "flag" or "exclude".');
+    const quoteQuality = query.get("quoteQuality") ?? REAL_MARKET_DEFAULTS.quoteQuality;
+    if (!(QUOTE_QUALITIES as readonly string[]).includes(quoteQuality))
+      throw new HttpError(400, 'quoteQuality must be "per-card" or "any".');
+    const special = query.get("specialPolicy") ?? "assume-standard";
+    if (!(SPECIAL_POLICIES as readonly string[]).includes(special))
+      throw new HttpError(400, 'specialPolicy must be "assume-standard" or "exclude".');
     const snapshot = await this.#resolveSnapshot(query.get("snapshotId"));
-    return (await this.#market(snapshot, platform as MarketPlatform, hours, stale)).summary;
+    return (
+      await this.#market(snapshot, {
+        kind,
+        platform: platform as MarketPlatform,
+        maxPriceAgeHours: hours,
+        stale,
+        quoteQuality: quoteQuality as QuoteQuality,
+        special: special as SpecialPolicy,
+      })
+    ).summary;
   }
 
   /**
@@ -875,7 +997,7 @@ export class App {
    */
   async demoMarket(body: unknown): Promise<MarketSummaryDto> {
     const req = parse(DemoMarketRequestSchema, body);
-    const existing = await this.state.market();
+    const existing = await this.state.market("demo");
     const data = existing.state === "ok" ? existing.data : null;
     if (
       existing.state !== "missing" &&
@@ -905,8 +1027,16 @@ export class App {
         affiliations,
       }),
     );
-    return (await this.#market(snapshot, req.platform, DEFAULT_MAX_PRICE_AGE_HOURS, "flag"))
-      .summary;
+    return (
+      await this.#market(snapshot, {
+        kind: "demo",
+        platform: req.platform,
+        maxPriceAgeHours: DEFAULT_MAX_PRICE_AGE_HOURS,
+        stale: "flag",
+        quoteQuality: "any",
+        special: "assume-standard",
+      })
+    ).summary;
   }
 
   async transfers(body: unknown): Promise<JobDto> {
@@ -943,13 +1073,16 @@ export class App {
     // never rebuild them.
     const reference = await this.#reference(mode);
     const styles = req.objective === "chemistry-adjusted" ? await this.#chemistryStyles() : null;
-    const market = await this.#market(
-      snapshot,
-      req.platform,
-      req.maxPriceAgeHours,
-      req.stalePolicy,
-    );
+    const market = await this.#market(snapshot, {
+      kind: req.market,
+      platform: req.platform,
+      maxPriceAgeHours: req.maxPriceAgeHours,
+      stale: req.stalePolicy,
+      quoteQuality: req.quoteQuality,
+      special: req.specialPolicy,
+    });
     if (!market.selection) throw new HttpError(409, market.summary.problem ?? "No market data.");
+    if (market.summary.emptyReason) throw new HttpError(409, market.summary.emptyReason);
     const inferred =
       mode === "enhanced-experimental" && reference ? inferredPlayStyleMap(reference) : undefined;
     const marketCards = candidateOptimizerCards(market.selection.accepted, {
@@ -1074,8 +1207,18 @@ export class App {
           basis: c.classification.basis,
           applied: profile.classification !== "unknown",
         },
-        price: { ...c.price, ageHours: a.ageHours, stale: a.stale },
-        provenance: c.provenance,
+        price: {
+          coins: c.price.coins,
+          platform: c.price.platform,
+          observedAt: c.price.observedAt,
+          kind: c.price.kind,
+          ageHours: a.ageHours,
+          stale: a.stale,
+          ...(c.price.source ? { source: c.price.source } : {}),
+          ...(c.price.exact !== undefined ? { exact: c.price.exact } : {}),
+        },
+        ...(c.positionsEvidence ? { positionsEvidence: c.positionsEvidence } : {}),
+        provenance: { source: c.provenance.source, note: c.provenance.note },
         chemistryStyleId: c.chemistryStyleId,
       };
     }
@@ -1086,10 +1229,34 @@ export class App {
         : ctx.settings.stylePolicy === "optimize"
           ? "HYPOTHETICAL STYLES: each purchase is scored with its best compatible chemistry style. This assumes the consumable is available; its cost is NOT in the budget or in any price."
           : "Each purchase keeps the chemistry style recorded on its listing; when the listing records none, it is scored with no style (no boosts). No consumable is included in any price.";
+    const real = m.realImport ?? null;
     const notes = [
       ...(m.synthetic
         ? [
             "DEMONSTRATION DATA: fictional players with generated prices. Not real players, cards or market prices.",
+          ]
+        : []),
+      ...(real
+        ? [
+            `PRELIMINARY: real candidates from a bounded sample of ${String(m.accepted)} card versions imported ${real.importedAt}, not the whole transfer market.`,
+            "Your club data covers only part of your cards: a recommended purchase may be a player you already own outside the imported cards.",
+            ...(real.primaryOnlyPositions > 0
+              ? [
+                  `${String(real.primaryOnlyPositions)} candidate(s) are offered only at their main position: their alternative positions are not known.`,
+                ]
+              : []),
+            `Quote ages are measured at ${m.evaluatedAt ?? "planning time"}; the market was imported at ${real.importedAt}, and each quote keeps its own observation time.`,
+            ...(ctx.settings.maxPriceAgeHours > 0.25 || ctx.settings.stalePolicy === "flag"
+              ? [
+                  `RESEARCH SETTINGS: quotes up to ${ctx.settings.maxPriceAgeHours < 1 ? `${String(Math.round(ctx.settings.maxPriceAgeHours * 60))} minutes` : `${String(ctx.settings.maxPriceAgeHours)} hours`} old are allowed${ctx.settings.stalePolicy === "flag" ? " and older ones are used, flagged" : ""}. The provider treats a quote as stale after 15 minutes: these are past prices, not current ones.`,
+                ]
+              : []),
+            (ctx.settings.quoteQuality ?? "per-card") === "per-card"
+              ? `Quotes: the provider's per-card reads only${(m.excludedInexact ?? 0) > 0 ? ` (${String(m.excludedInexact)} candidate(s) priced only by a players-list price were left out)` : ""}.`
+              : "EXPLORATORY QUOTES: players-list prices are included when the card's own per-card read supports them; they carry no listings of their own and may not be available at that price.",
+            (ctx.settings.specialPolicy ?? "assume-standard") === "exclude"
+              ? `${String(m.excludedSpecial ?? 0)} candidate(s) whose special card type (Icon, Hero, promo) is unresolved were left out.`
+              : "Icon, Hero and promo cards whose chemistry type the provider's label does not settle are scored for chemistry as standard cards. This may overestimate or underestimate chemistry; confirm the type in the game before relying on it.",
           ]
         : []),
       "Prices are quoted observations from the market file, not guaranteed purchase prices.",

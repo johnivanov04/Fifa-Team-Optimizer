@@ -577,12 +577,13 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
           initial,
           ...(req.signal ? { signal: req.signal } : {}),
           ...(req.shouldStop ? { shouldStop: req.shouldStop } : {}),
-          onProgress: (n, inc) =>
+          onProgress: (n, inc, spend) =>
             req.onProgress?.({
               formationId: formation.id,
               nodes: acc.nodes + n,
               elapsedMs: Date.now() - started,
-              incumbent: inc,
+              incumbent: req.spendFloor === undefined ? inc : null,
+              ...(req.spendFloor === undefined ? {} : { spend }),
             }),
         });
         acc.buildMs += out.buildMs;
@@ -642,12 +643,13 @@ export function optimizeLineups(req: OptimizeRequest): OptimizationResult {
           maxNodes: Math.max(0, maxNodes - acc.nodes),
           ...(req.signal ? { signal: req.signal } : {}),
           ...(req.shouldStop ? { shouldStop: req.shouldStop } : {}),
-          onProgress: (n, inc) =>
+          onProgress: (n, inc, spend) =>
             req.onProgress?.({
               formationId: formation.id,
               nodes: acc.nodes + n,
               elapsedMs: Date.now() - started,
-              incumbent: inc,
+              incumbent: req.spendFloor === undefined ? inc : null,
+              ...(req.spendFloor === undefined ? {} : { spend }),
             }),
         });
         acc.nodes += out.nodes;

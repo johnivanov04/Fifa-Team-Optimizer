@@ -13,8 +13,47 @@ import { DEFAULT_SETTINGS, type OptimizerSettings } from "./settings.js";
 
 export const PLATFORMS = ["console", "pc"] as const;
 export const PLATFORM_LABEL = { console: "Console", pc: "PC" } as const;
+/** Where a real quote came from (the provider's dedicated price read is preferred). */
+export const PRICE_SOURCE_LABEL: Readonly<Record<string, string>> = {
+  "prices-endpoint": "from the price endpoint",
+  "list-quote": "from catalogue quotes",
+  "list-summary": "from catalogue summary prices",
+};
+/** The two local markets. They are never mixed in one search. */
+export const MARKETS = ["demo", "real"] as const;
+export const MARKET_LABEL = {
+  demo: "Demonstration market (fictional)",
+  real: "Imported real market (preliminary)",
+} as const;
+
+export const QUOTE_QUALITIES = ["per-card", "any"] as const;
+export const QUOTE_QUALITY_LABEL = {
+  "per-card": "Per-card reads only (recommended)",
+  any: "Also players-list prices (exploratory)",
+} as const;
+export const SPECIAL_POLICIES = ["assume-standard", "exclude"] as const;
+export const SPECIAL_POLICY_LABEL = {
+  "assume-standard": "Include, scored as standard cards",
+  exclude: "Leave out",
+} as const;
+/** Freshness choices in hours: 15 minutes (the provider's threshold) up to one year. */
+export const FRESHNESS_HOURS = [0.25, 1, 6, 24, 168, 8760] as const;
+export const FRESHNESS_LABEL: Readonly<Record<number, string>> = {
+  0.25: "15 minutes (provider's threshold)",
+  1: "1 hour",
+  6: "6 hours",
+  24: "24 hours",
+  168: "7 days",
+  8760: "1 year (offline research)",
+};
 
 export interface TransferSettings {
+  /** Which local market to plan against. */
+  readonly market: (typeof MARKETS)[number];
+  /** Real market: which provider observations to use. */
+  readonly quoteQuality: (typeof QUOTE_QUALITIES)[number];
+  /** Real market: Icon, Hero and promo cards whose chemistry type is unresolved. */
+  readonly specialPolicy: (typeof SPECIAL_POLICIES)[number];
   readonly budget: number;
   readonly maxPurchases: number;
   readonly platform: (typeof PLATFORMS)[number];
@@ -27,6 +66,9 @@ export interface TransferSettings {
 }
 
 export const DEFAULT_TRANSFER_SETTINGS: TransferSettings = {
+  market: "demo",
+  quoteQuality: "per-card",
+  specialPolicy: "assume-standard",
   budget: 150_000,
   maxPurchases: 3,
   platform: "console",
@@ -37,6 +79,21 @@ export const DEFAULT_TRANSFER_SETTINGS: TransferSettings = {
 };
 
 /** Whole coins from user text ("150000", "150,000", "150k", "1.5m"); null when invalid. */
+/**
+ * Each market's freshness defaults: the demonstration market keeps 24 hours
+ * (flagged); a real market uses the provider's 15 minutes, excludes stale
+ * quotes and uses per-card reads. Applied when the market is switched; the
+ * user can then change each one (offline research).
+ */
+export function withMarket(
+  t: TransferSettings,
+  market: (typeof MARKETS)[number],
+): TransferSettings {
+  return market === "real"
+    ? { ...t, market, maxPriceAgeHours: 0.25, stalePolicy: "exclude", quoteQuality: "per-card" }
+    : { ...t, market, maxPriceAgeHours: 24, stalePolicy: "flag" };
+}
+
 export function parseCoins(text: string): number | null {
   const t = text
     .trim()
@@ -141,16 +198,25 @@ export function readTransferSettings(raw: string | null): {
     l.formationIds[0] !== ""
       ? [l.formationIds[0]]
       : L.formationIds;
+  const transfer: TransferSettings = {
+    market: oneOf(t.market, MARKETS, T.market),
+    quoteQuality: oneOf(t.quoteQuality, QUOTE_QUALITIES, T.quoteQuality),
+    specialPolicy: oneOf(t.specialPolicy, SPECIAL_POLICIES, T.specialPolicy),
+    budget: intIn(t.budget, 0, 100_000_000, T.budget),
+    maxPurchases: intIn(t.maxPurchases, 0, 11, T.maxPurchases),
+    platform: oneOf(t.platform, PLATFORMS, T.platform),
+    maxPriceAgeHours: oneOf(t.maxPriceAgeHours, FRESHNESS_HOURS, T.maxPriceAgeHours),
+    stalePolicy: oneOf(t.stalePolicy, ["flag", "exclude"] as const, T.stalePolicy),
+    priceBufferPct: oneOf(t.priceBufferPct, PRICE_BUFFERS, T.priceBufferPct),
+    searchMs: oneOf(t.searchMs, SEARCH_TIMES, 60_000),
+  };
   return {
-    transfer: {
-      budget: intIn(t.budget, 0, 100_000_000, T.budget),
-      maxPurchases: intIn(t.maxPurchases, 0, 11, T.maxPurchases),
-      platform: oneOf(t.platform, PLATFORMS, T.platform),
-      maxPriceAgeHours: intIn(t.maxPriceAgeHours, 1, 8760, T.maxPriceAgeHours),
-      stalePolicy: oneOf(t.stalePolicy, ["flag", "exclude"] as const, T.stalePolicy),
-      priceBufferPct: oneOf(t.priceBufferPct, PRICE_BUFFERS, T.priceBufferPct),
-      searchMs: oneOf(t.searchMs, SEARCH_TIMES, 60_000),
-    },
+    // Real-market settings saved before the quote policy existed (Phase 7B-A2)
+    // carried the demonstration defaults: they get the real market's own.
+    transfer:
+      transfer.market === "real" && t.quoteQuality === undefined
+        ? withMarket(transfer, "real")
+        : transfer,
     lineup: {
       formationIds: formation,
       allowUnverified: bool(l.allowUnverified, L.allowUnverified),
@@ -196,12 +262,20 @@ export function planBlockedReason(x: {
   readonly marketAvailable: boolean;
   readonly budgetValid: boolean;
   readonly ready: boolean;
+  /** Which market is chosen (the message differs). */
+  readonly market?: (typeof MARKETS)[number];
+  /** The market exists but nothing is usable under the settings (see the summary). */
+  readonly emptyReason?: string | null;
 }): string | null {
   if (!x.ready) return "Loading your settings…";
   if (x.running) return "A plan search is already running.";
   if (x.frontierRunning)
     return "The budget alternatives are being computed; one search runs at a time.";
-  if (!x.marketAvailable) return "No market data yet: generate the demonstration market first.";
+  if (!x.marketAvailable)
+    return x.market === "real"
+      ? "No imported real market yet: import one with the command-line tool first."
+      : "No market data yet: generate the demonstration market first.";
+  if (x.emptyReason) return "No usable real-market prices under these settings (see Market data).";
   if (!x.budgetValid) return "Fix the budget above first.";
   return null;
 }
@@ -248,6 +322,9 @@ export function transferRequest(
     task,
     priceBufferPct: t.priceBufferPct,
     timeLimitMs: t.searchMs,
+    market: t.market,
+    quoteQuality: t.quoteQuality,
+    specialPolicy: t.specialPolicy,
   };
 }
 

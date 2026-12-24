@@ -149,7 +149,12 @@ describe("no network access or credential handling in application code", () => {
     }
     const reached = [...seen].map((f) => relative(ROOT, f));
     expect(reached).toContain(join("src", "server", "app.ts"));
-    for (const forbidden of ["datafluxorHttp.ts", "datafluxorImport.ts", "requestLedger.ts"])
+    for (const forbidden of [
+      "datafluxorHttp.ts",
+      "datafluxorImport.ts",
+      "datafluxorMarketImport.ts",
+      "requestLedger.ts",
+    ])
       expect(reached.filter((f) => f.endsWith(forbidden))).toEqual([]);
   });
 

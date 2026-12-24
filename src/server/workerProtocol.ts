@@ -86,6 +86,8 @@ export type FromWorker =
       readonly formationId: string;
       readonly nodes: number;
       readonly incumbent: number | null;
+      /** Transfer cost stage: the cheapest spend found so far (budgeted coins). */
+      readonly spend?: { readonly coins: number; readonly purchases: number } | null;
       /** Transfer jobs: the stage being searched. */
       readonly stage?: TransferStageProgress;
     }

@@ -8,6 +8,7 @@ Status as of 2026-12-15:
 - **Unexpected billing stops a run:** a response reporting a credit cost above 1 (header or body) halts the transport.
 - **Saved response copies are club-scoped:** only owned card records are kept; other cards, prices and image references are dropped before writing.
 - **Upstream provenance is unresolved:** the provider states its catalogue is built from public FC 27 market data; that has not been independently verified, and EA's artwork rights are not established.
+- **Market data (Phase 7B-A).** A later written update from the provider (recorded locally) adds transfer candidates and console/PC prices. The local configuration records it as an amendment enabling the `market-candidates` and `market-prices` scopes; a bounded pilot import has run under an explicit 15-request approval. See [transfer-optimization.md](transfer-optimization.md#real-market-data-phase-7b-a).
 
 Code: `src/metadata/datafluxor/`. Tests use only synthetic fixtures (`test/fixtures/datafluxor.ts`).
 
@@ -103,7 +104,8 @@ The existing enrichment rules apply unchanged. Owned rating, positions, face att
 Required scopes:
 
 - `api-access`, `local-storage`, `derived-metrics`;
-- plus `catalogue-mirror` for bulk catalogue strategies.
+- plus `catalogue-mirror` for bulk catalogue strategies;
+- plus `market-candidates` and `market-prices` for the market import (Phase 7B-A).
 
 A granted file records:
 
@@ -113,11 +115,13 @@ A granted file records:
 - `dataProvenance`
 - `licenseSummary`
 - optional `quotes`, `conditions`, `prohibitions`, `notAuthorizedHere`, `unresolved`
+- optional `amendments`: later provider updates, each with its receipt time, document reference, the scopes it adds (which must also be listed in `scopes`), what it permits, and its conditions, prohibitions, uses not enabled here and open questions. An amendment dated in the future blocks every import.
 - `confirmedByUser: true`
 
 The current local configuration (not in Git) records:
 
-- **scopes:** `api-access`, `local-storage`, `derived-metrics`. `catalogue-mirror` is not granted, so bulk catalogue strategies stay blocked;
+- **scopes:** `api-access`, `local-storage`, `derived-metrics`, `market-candidates`, `market-prices`. `catalogue-mirror` is not enabled, so bulk catalogue strategies stay blocked;
+- **amendment (2026-12-23):** the provider's market permission, recorded as relayed by the user, with its prohibitions (no resale, sublicensing, third-party raw access or bulk downloads for third parties; no quota or rate-limit circumvention) and its open question (collection methods undisclosed; not affiliated with EA);
 - **quotes:** the provider's own wording on local caching and display, and on where its data comes from (kept only in the local file);
 - **conditions:** key stays server-side; comply with EA's terms; images may be displayed but not redistributed;
 - **prohibitions:** reselling, sublicensing, or giving third parties raw data or API access;
@@ -198,9 +202,10 @@ The web server loads `data/metadata/*.json` and shows, per card: names and short
 
 **By licensing scope (as recorded):**
 
-1. Bulk strategies (`gold-and-special`, `full-catalogue`): the `catalogue-mirror` scope is not granted.
-2. Artwork: player photos, card backgrounds and badges are never imported or shown, although the provider permits display; EA's rights are not established.
-3. Redistribution of raw data or API access to anyone else (prohibited by the provider).
+1. Bulk strategies (`gold-and-special`, `full-catalogue`): the provider permits catalogue paging, but the `catalogue-mirror` scope is not enabled until a full import is approved.
+2. The price refresh endpoint: not part of any approved import.
+3. Artwork: player photos, card backgrounds and badges are never imported or shown, although the provider permits display; EA's rights are not established.
+4. Redistribution of raw data or API access to anyone else (prohibited by the provider).
 
 **Unresolved provenance:** DataFluxor's upstream collection methods are not independently verified; the grant has no stated date or expiry.
 

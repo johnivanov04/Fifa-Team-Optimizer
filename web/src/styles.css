@@ -2008,6 +2008,14 @@ section[aria-label="Reference metadata"] h4 {
   color: #ffd28a;
   letter-spacing: 0.08em;
 }
+/* Real market (Phase 7B-A): solid blue border, so it never reads as demonstration data. */
+.demo-banner.real-banner {
+  border: 2px solid var(--blue-2);
+  background: rgba(95, 176, 255, 0.1);
+}
+.demo-banner.real-banner strong {
+  color: var(--blue);
+}
 .transfer-stats {
   grid-template-columns: repeat(5, minmax(0, 1fr));
   margin-bottom: 12px;

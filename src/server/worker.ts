@@ -127,6 +127,7 @@ port.on("message", (msg: ToWorker) => {
           formationId: p.formationId,
           nodes: p.nodes,
           incumbent: p.incumbent,
+          ...(p.spend ? { spend: p.spend } : {}),
           ...(stage ? { stage } : {}),
         });
       },

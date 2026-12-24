@@ -22,7 +22,7 @@
  */
 import * as highsModule from "highs";
 import type { CompiledProblem, SearchSolution, TransferBudget } from "./search.js";
-import { assignmentValue } from "./search.js";
+import { assignmentValue, decodeSpendKey } from "./search.js";
 
 type Loader = (typeof highsModule)["default"]["default"];
 export type HighsInstance = Awaited<ReturnType<Loader>>;
@@ -63,7 +63,16 @@ export interface HighsSolveOptions {
   readonly signal?: AbortSignal;
   readonly shouldStop?: () => boolean;
   /** Periodic progress from HiGHS's MIP interrupt callback (nodes, incumbent objective). */
-  readonly onProgress?: (nodes: number, incumbent: number | null) => void;
+  /**
+   * Periodic progress. In a transfer cost pass (`spendFloor`), the model's
+   * objective is −(12 × coins + purchases), so it is reported as `spend`
+   * and `incumbent` is null.
+   */
+  readonly onProgress?: (
+    nodes: number,
+    incumbent: number | null,
+    spend: { coins: number; purchases: number } | null,
+  ) => void;
 }
 
 export interface HighsOutcome {
@@ -584,10 +593,10 @@ export function solveWithHighs(
           if (o.onProgress && now - lastProgress >= 250) {
             lastProgress = now;
             const inc = e.data.objective_function_value;
-            o.onProgress(
-              Number(e.data.mip_node_count ?? 0),
-              typeof inc === "number" && Number.isFinite(inc) ? inc : null,
-            );
+            const known = typeof inc === "number" && Number.isFinite(inc) ? inc : null;
+            const nodes = Number(e.data.mip_node_count ?? 0);
+            if (o.spendFloor === undefined) o.onProgress(nodes, known, null);
+            else o.onProgress(nodes, null, known === null ? null : decodeSpendKey(-known));
           }
           return undefined;
         },

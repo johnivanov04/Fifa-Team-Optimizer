@@ -30,8 +30,18 @@ import {
   SEARCH_TIMES,
   writeTransferSettings,
   type TransferLineup,
+  FRESHNESS_HOURS,
+  FRESHNESS_LABEL,
+  MARKET_LABEL,
+  MARKETS,
+  QUOTE_QUALITIES,
+  QUOTE_QUALITY_LABEL,
+  SPECIAL_POLICIES,
+  SPECIAL_POLICY_LABEL,
+  withMarket,
   PLATFORM_LABEL,
   PLATFORMS,
+  PRICE_SOURCE_LABEL,
   playerRef,
   PRICE_BUFFERS,
   PROOF_CHEAPEST_TEXT,
@@ -88,6 +98,11 @@ function useFollowJob(
   }, [job, setJob, done]);
 }
 
+/** A freshness threshold in words ("15 min", "24 h"). */
+function ageLimit(hours: number): string {
+  return hours < 1 ? `${String(Math.round(hours * 60))} min` : `${String(hours)} h`;
+}
+
 /** Search progress: stage, time used of the shared limit, best objective so far, cancel. */
 function JobProgress({ job, onCancel }: { job: JobDto; onCancel: () => void }) {
   const st = job.progress?.stage;
@@ -97,9 +112,11 @@ function JobProgress({ job, onCancel }: { job: JobDto; onCancel: () => void }) {
         label={`${st ? (st.step > 0 ? `Step ${String(st.step)} of ${String(st.steps)}: ` : "") + st.label : "Starting"}… ${seconds(job.elapsedMs)} of ${seconds(job.budgetMs)}`}
       />
       <span className="muted small">
-        {job.progress?.incumbent != null
-          ? `Best objective found in this step so far: ${fmt3(job.progress.incumbent)}. `
-          : ""}
+        {job.progress?.spend
+          ? `Cheapest plan found in this step so far: ${coins(job.progress.spend.coins)} coins (budgeted), ${String(job.progress.spend.purchases)} purchase${job.progress.spend.purchases === 1 ? "" : "s"}. `
+          : job.progress?.incumbent != null
+            ? `Best objective found in this step so far: ${fmt3(job.progress.incumbent)}. `
+            : ""}
         Cancelling keeps the best validated plan found so far.
       </span>
       <button
@@ -128,11 +145,14 @@ export function Transfers() {
     setTransferSettings,
   } = useStore();
   const ids = {
+    market: useId(),
     budget: useId(),
     max: useId(),
     platform: useId(),
     age: useId(),
     stale: useId(),
+    quotes: useId(),
+    special: useId(),
     formation: useId(),
     profile: useId(),
     mode: useId(),
@@ -188,9 +208,12 @@ export function Transfers() {
     api
       .market({
         snapshotId,
+        market: t.market,
         platform: t.platform,
         maxPriceAgeHours: t.maxPriceAgeHours,
         stalePolicy: t.stalePolicy,
+        quoteQuality: t.quoteQuality,
+        specialPolicy: t.specialPolicy,
       })
       .then(
         (m) => {
@@ -201,7 +224,15 @@ export function Transfers() {
           setMarketError(errorText(err));
         },
       );
-  }, [t.platform, t.maxPriceAgeHours, t.stalePolicy, snapshotId]);
+  }, [
+    t.market,
+    t.platform,
+    t.maxPriceAgeHours,
+    t.stalePolicy,
+    t.quoteQuality,
+    t.specialPolicy,
+    snapshotId,
+  ]);
 
   const loadPlans = useCallback(() => {
     api.transferPlans().then(setPlans, () => {
@@ -234,6 +265,8 @@ export function Transfers() {
     frontierRunning,
     marketAvailable: market?.available === true,
     budgetValid: budgetError === null,
+    market: t.market,
+    emptyReason: market?.emptyReason ?? null,
   });
 
   const generateDemo = () => {
@@ -353,7 +386,11 @@ export function Transfers() {
   const formations = (meta?.formations ?? []).filter(
     (f) => lineup.allowUnverified || f.verification === "verified",
   );
-  const synthetic = market?.synthetic === true || view?.market.synthetic === true;
+  // The shown plan's own market decides the banner once there is one.
+  const synthetic = view ? view.market.synthetic : market?.synthetic === true;
+  const realShown = view
+    ? view.market.kind === "real"
+    : t.market === "real" && market?.available === true;
   const adjusted = lineup.objective === "chemistry-adjusted";
   const profileName =
     meta?.profiles.find((p) => p.id === lineup.profileId)?.name ?? lineup.profileId;
@@ -362,6 +399,7 @@ export function Transfers() {
     <Panel
       title="Market data"
       actions={
+        t.market === "demo" &&
         (market === null || !market.available || market.synthetic) && (
           <button type="button" className="btn btn-sm" disabled={busy} onClick={generateDemo}>
             {market?.available === true
@@ -377,6 +415,11 @@ export function Transfers() {
         </Banner>
       )}
       {market && !market.available && <p className="muted">{market.problem}</p>}
+      {market?.emptyReason && (
+        <Banner tone="warn" title="No usable real-market prices">
+          {market.emptyReason}
+        </Banner>
+      )}
       {market?.available && (
         <ul className="plain-list small">
           <li>
@@ -390,14 +433,54 @@ export function Transfers() {
           <li>
             {market.accepted} candidates on {PLATFORM_LABEL[market.platform]}
             {market.staleAccepted > 0 &&
-              ` (${String(market.staleAccepted)} with prices older than ${String(market.maxPriceAgeHours)} h, flagged)`}
-            {market.generatedAt && ` · generated ${dateTime(market.generatedAt)}`}
+              ` (${String(market.staleAccepted)} with prices older than ${ageLimit(market.maxPriceAgeHours)}, flagged)`}
+            {market.realImport
+              ? ` · imported ${dateTime(market.realImport.importedAt)}`
+              : market.generatedAt && ` · generated ${dateTime(market.generatedAt)}`}
           </li>
+          {market.realImport && market.accepted > 0 && (
+            <>
+              <li>
+                Quotes observed{" "}
+                {market.realImport.oldestQuoteAt
+                  ? `${dateTime(market.realImport.oldestQuoteAt)} to ${dateTime(market.realImport.newestQuoteAt ?? market.realImport.oldestQuoteAt)}`
+                  : "—"}{" "}
+                (
+                {Object.entries(market.realImport.priceSources)
+                  .map(([k, n]) => `${String(n)} ${PRICE_SOURCE_LABEL[k] ?? k}`)
+                  .join(", ")}
+                ). Quote ages are measured now
+                {market.evaluatedAt ? ` (${dateTime(market.evaluatedAt)})` : ""}, not at the import.
+              </li>
+              <li className="muted">
+                Coverage: a bounded sample, not the whole market.{" "}
+                {market.realImport.primaryOnlyPositions} offered at their main position only
+                (alternative positions unknown); {market.realImport.withoutDetail} without detailed
+                attributes; {market.realImport.providerSpecial} special card types claimed by the
+                provider (scored for chemistry as standard cards).
+              </li>
+            </>
+          )}
           <li className="muted">
             Not used: {market.otherPlatform} priced for another platform, {market.excludedStale}{" "}
-            excluded as stale, {market.alreadyOwned} already owned, {market.rejected} rejected as
-            invalid.
+            older than {ageLimit(market.maxPriceAgeHours)}
+            {(market.excludedInexact ?? 0) > 0 &&
+              `, ${String(market.excludedInexact)} priced only by a players-list price`}
+            {(market.excludedSpecial ?? 0) > 0 &&
+              `, ${String(market.excludedSpecial)} with an unresolved special card type`}
+            , {market.alreadyOwned} already owned, {market.rejected} rejected.
           </li>
+          {Object.keys(market.rejectedReasons ?? {}).length > 0 && (
+            <li className="muted">
+              Rejected:{" "}
+              {Object.entries(market.rejectedReasons ?? {})
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 4)
+                .map(([why, n]) => `${String(n)} × ${why}`)
+                .join("; ")}
+              .
+            </li>
+          )}
         </ul>
       )}
     </Panel>
@@ -411,6 +494,21 @@ export function Transfers() {
           Hypothetical plans: nothing is bought or sold, and your club is never changed.
         </span>
       </div>
+
+      {realShown && !synthetic && (
+        <div
+          className="demo-banner real-banner"
+          role="note"
+          aria-label="Preliminary real market data"
+        >
+          <strong>PRELIMINARY · REAL MARKET SAMPLE</strong>
+          <span>
+            Real cards with quoted prices from a small imported sample, not the whole market. Your
+            club data covers only part of your cards, so a suggestion may be a player you already
+            own. Prices are past observations, not guaranteed purchase prices.
+          </span>
+        </div>
+      )}
 
       {synthetic && (
         <div className="demo-banner" role="note" aria-label="Demonstration data">
@@ -433,6 +531,78 @@ export function Transfers() {
               if (blocked === null) run();
             }}
           >
+            <label className="field" htmlFor={ids.market}>
+              <span>Market data</span>
+              <select
+                id={ids.market}
+                value={t.market}
+                onChange={(e) => {
+                  const v = e.target.value === "real" ? "real" : "demo";
+                  // Each market brings its own freshness defaults (15 minutes and
+                  // per-card reads for a real one); they can be changed below.
+                  setT((x) => withMarket(x, v));
+                }}
+              >
+                {MARKETS.map((m) => (
+                  <option key={m} value={m}>
+                    {MARKET_LABEL[m]}
+                  </option>
+                ))}
+              </select>
+              <span className="muted small">
+                {t.market === "real"
+                  ? "Real cards and quoted prices imported earlier with the command-line tool. This page never contacts the provider."
+                  : "Fictional players with generated prices, for trying the planner."}
+              </span>
+            </label>
+            {t.market === "real" && (
+              <>
+                <label className="field" htmlFor={ids.quotes}>
+                  <span>Quotes</span>
+                  <select
+                    id={ids.quotes}
+                    value={t.quoteQuality}
+                    onChange={(e) => {
+                      const v = QUOTE_QUALITIES.find((q) => q === e.target.value);
+                      if (v) setT((x) => ({ ...x, quoteQuality: v }));
+                    }}
+                  >
+                    {QUOTE_QUALITIES.map((q) => (
+                      <option key={q} value={q}>
+                        {QUOTE_QUALITY_LABEL[q]}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="muted small">
+                    {t.quoteQuality === "per-card"
+                      ? "Only prices the provider read from the card's own listings. Fewer cards qualify."
+                      : "Adds the provider's players-list prices that the card's own listings support. More cards, but these prices have no listings of their own."}{" "}
+                    Neither guarantees you can buy at that price.
+                  </span>
+                </label>
+                <label className="field" htmlFor={ids.special}>
+                  <span>Icon, Hero and promo cards</span>
+                  <select
+                    id={ids.special}
+                    value={t.specialPolicy}
+                    onChange={(e) => {
+                      const v = SPECIAL_POLICIES.find((q) => q === e.target.value);
+                      if (v) setT((x) => ({ ...x, specialPolicy: v }));
+                    }}
+                  >
+                    {SPECIAL_POLICIES.map((q) => (
+                      <option key={q} value={q}>
+                        {SPECIAL_POLICY_LABEL[q]}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="muted small">
+                    Their chemistry type is not confirmed. Scored as standard cards, their chemistry
+                    may be over- or underestimated.
+                  </span>
+                </label>
+              </>
+            )}
             <label className="field" htmlFor={ids.budget}>
               <span>Coins available</span>
               <input
@@ -656,19 +826,28 @@ export function Transfers() {
                 Include active loan cards
               </label>
               <label className="field" htmlFor={ids.age}>
-                <span>Prices are stale after (hours)</span>
-                <input
+                <span>Prices are stale after</span>
+                <select
                   id={ids.age}
-                  type="number"
-                  min={1}
-                  max={8760}
                   value={t.maxPriceAgeHours}
                   onChange={(e) => {
                     const n = Number(e.target.value);
-                    if (Number.isInteger(n) && n >= 1 && n <= 8760)
+                    if ((FRESHNESS_HOURS as readonly number[]).includes(n))
                       setT((x) => ({ ...x, maxPriceAgeHours: n }));
                   }}
-                />
+                >
+                  {FRESHNESS_HOURS.map((h) => (
+                    <option key={h} value={h}>
+                      {FRESHNESS_LABEL[h] ?? `${String(h)} h`}
+                    </option>
+                  ))}
+                </select>
+                {t.market === "real" && (
+                  <span className="muted small">
+                    The provider treats a quote as stale after 15 minutes. Longer thresholds are for
+                    offline research: the quotes are past prices.
+                  </span>
+                )}
               </label>
               <label className="field" htmlFor={ids.stale}>
                 <span>Stale prices</span>
@@ -851,7 +1030,11 @@ export function Transfers() {
                       {p.objectiveChange === null ? "—" : signed(p.objectiveChange, 3)} ·{" "}
                       {dateTime(p.savedAt)}
                     </span>
-                    {p.synthetic && <Badge tone="warn">demo data</Badge>}
+                    {p.synthetic ? (
+                      <Badge tone="warn">demo data</Badge>
+                    ) : (
+                      <Badge tone="neutral">real sample</Badge>
+                    )}
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
@@ -1058,6 +1241,33 @@ function PlanView({ view }: { view: PlanViewDto }) {
                       <td>
                         {r.name} <span className="muted small">{r.detail}</span>{" "}
                         {c?.classification.basis === "synthetic" && <Badge tone="warn">demo</Badge>}
+                        {c?.positionsEvidence === "primary-only" && (
+                          <span className="muted small">
+                            {" "}
+                            · main position only (other positions unknown)
+                          </span>
+                        )}
+                        {c?.positionsEvidence === "primary-and-filter" && (
+                          <span className="muted small">
+                            {" "}
+                            · extra position from a position filter
+                          </span>
+                        )}
+                        {c?.classification.basis === "provider" &&
+                          c.classification.value !== "standard" && (
+                            <>
+                              {" "}
+                              <Badge tone="warn">special type unresolved</Badge>
+                              <span className="muted small">
+                                {" "}
+                                provider says{" "}
+                                {c.classification.value === "unknown"
+                                  ? "promo"
+                                  : c.classification.value}
+                                ; chemistry counted as a standard card
+                              </span>
+                            </>
+                          )}
                       </td>
                       <td>
                         {out.name}
@@ -1068,6 +1278,25 @@ function PlanView({ view }: { view: PlanViewDto }) {
                       <td>
                         {c ? quoteAge(c.price.ageHours) : "—"}{" "}
                         {c?.price.stale && <Badge tone="warn">stale</Badge>}
+                        {c?.price.exact === true && (
+                          <span className="muted small"> per-card read</span>
+                        )}
+                        {c?.price.exact === false && (
+                          <>
+                            {" "}
+                            <Badge tone="warn">players-list price</Badge>
+                            <span className="muted small"> no listings of its own</span>
+                          </>
+                        )}
+                        {c?.classification.basis === "provider" && (
+                          <span className="muted small">
+                            {" "}
+                            · observed {dateTime(c.price.observedAt)}
+                            {c.price.source
+                              ? `, ${PRICE_SOURCE_LABEL[c.price.source] ?? c.price.source}`
+                              : ""}
+                          </span>
+                        )}
                       </td>
                       {styled && (
                         <td>
@@ -1085,6 +1314,14 @@ function PlanView({ view }: { view: PlanViewDto }) {
               </tbody>
             </table>
           </div>
+        )}
+        {p.purchases.some(
+          (b) => view.candidates[String(b.key)]?.classification.basis === "provider",
+        ) && (
+          <p className="muted small" role="note">
+            Your imported club holds only part of your cards: you may already own one of these
+            players outside the imported cards. Quote ages are measured when the plan was made.
+          </p>
         )}
         {p.proposed && (
           <p className="small" aria-label="Proof status">

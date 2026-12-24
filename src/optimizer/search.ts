@@ -290,6 +290,13 @@ export function spendKey(s: { coins: number; purchases: number }): number {
   return 12 * s.coins + s.purchases;
 }
 
+/** The inverse of `spendKey` (a solver value is rounded first). */
+export function decodeSpendKey(key: number): { coins: number; purchases: number } {
+  const k = Math.max(0, Math.round(key));
+  const coins = Math.floor(k / 12);
+  return { coins, purchases: k - 12 * coins };
+}
+
 /** A card's score in a slot at individual chemistry `chem` (the plain score without levels). */
 export function scoreAt(p: CompiledProblem, ci: number, si: number, chem: number): number {
   const table = p.levels ? p.levels[chem > 3 ? 3 : chem < 0 ? 0 : chem] : p.score;
@@ -339,7 +346,12 @@ export interface SearchOptions {
   readonly minDifferent: number;
   readonly deadline: number; // epoch ms
   readonly maxNodes: number;
-  readonly onProgress?: (nodes: number, incumbent: number | null) => void;
+  /** `spend`: with `spendFloor`, the spend of the cheapest lineup so far. */
+  readonly onProgress?: (
+    nodes: number,
+    incumbent: number | null,
+    spend: { coins: number; purchases: number } | null,
+  ) => void;
   readonly signal?: AbortSignal;
   readonly shouldStop?: () => boolean;
   /** A known feasible solution (satisfying every constraint) to start from. */
@@ -942,7 +954,12 @@ export function branchAndBound(p: CompiledProblem, o: SearchOptions): SearchOutc
         termination = "cancelled";
         return;
       }
-      o.onProgress?.(nodes, top[0]?.sol.objective ?? null);
+      const lead = top[0];
+      o.onProgress?.(
+        nodes,
+        lead?.sol.objective ?? null,
+        floor !== undefined && lead ? spendOf(p, lead.sol.assignment) : null,
+      );
     }
     if (nodes > o.maxNodes) {
       ctl.stopped = true;

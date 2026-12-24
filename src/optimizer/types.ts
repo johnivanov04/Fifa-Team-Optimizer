@@ -141,7 +141,13 @@ export interface SearchProgress {
   readonly formationId: string;
   readonly nodes: number;
   readonly elapsedMs: number;
+  /** Best lineup objective so far; null in a transfer cost stage (see `spend`). */
   readonly incumbent: number | null;
+  /**
+   * Transfer cost stage (`spendFloor` set): the spend of the cheapest lineup
+   * found so far, in budgeted coins, instead of the solver's internal cost.
+   */
+  readonly spend?: { readonly coins: number; readonly purchases: number } | null;
 }
 
 export type OptimalityStatus =

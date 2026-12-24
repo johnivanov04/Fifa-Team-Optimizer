@@ -324,9 +324,12 @@ describe("transfers through the API", () => {
       body: { snapshotId: null, platform: "console", size: 50 },
     });
     expect(r.status).toBe(409);
-    const v = await plan({ budget: 50_000 });
-    expect(v.market.synthetic).toBe(false);
-    expect(v.notes.join(" ")).not.toMatch(/DEMONSTRATION DATA/);
+    // Nor is it used as the demonstration market (Phase 7B-A: the markets never stand in for each other).
+    const notDemo = await api<MarketSummaryDto>(s.base, "/api/transfers/market");
+    expect(notDemo.body.available).toBe(false);
+    expect(notDemo.body.problem).toMatch(/does not hold demonstration data/);
+    const refused = await api(s.base, "/api/transfers", { body: { ...REQ, budget: 50_000 } });
+    expect(refused.status).toBe(409);
     await writeFile(file, "{not json");
     const m = await api<MarketSummaryDto>(s.base, "/api/transfers/market");
     expect(m.body.available).toBe(false);

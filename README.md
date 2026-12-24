@@ -50,10 +50,13 @@ architecture, roadmap and decisions.
 - A budget-constrained **transfer optimizer** (Phase 7A): the best XI from your cards plus
   affordable purchases from a local market file, jointly optimized with chemistry, with a budget
   frontier and price sensitivity (`fc27-club transfers`, or the **Transfers** page). Plans are
-  hypothetical: nothing is bought or sold and your club data never changes. So far only a
-  synthetic **demonstration** market exists (`fc27-club market-demo`): fictional players with
-  generated prices, labelled as such everywhere. Optimal means optimal within the supplied
-  candidates. See [docs/transfer-optimization.md](docs/transfer-optimization.md).
+  hypothetical: nothing is bought or sold and your club data never changes. Choose between a
+  synthetic **demonstration** market (`fc27-club market-demo`: fictional players with generated
+  prices, labelled as such everywhere) and an **imported real market** (Phase 7B-A:
+  `fc27-club datafluxor-market-import`, a bounded, approved retrieval of real cards and quoted
+  console/PC prices; the web app only reads it). The two are never mixed. Real quotes default to
+  the provider's per-card reads no older than 15 minutes; when none qualify, nothing is planned
+  (Phase 7B-A2). Optimal means optimal within the supplied candidates. See [docs/transfer-optimization.md](docs/transfer-optimization.md).
 
 ## Install
 

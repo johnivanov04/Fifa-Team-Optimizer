@@ -21,6 +21,67 @@ const STATUS: Record<TransferPlan["status"], string> = {
 };
 
 const coins = (n: number) => n.toLocaleString("en-US");
+
+/** How the market was read for this report. */
+export interface MarketReportContext {
+  readonly maxPriceAgeHours: number;
+  readonly stale: "flag" | "exclude";
+  readonly quoteQuality: "per-card" | "any";
+  readonly special: "assume-standard" | "exclude";
+  /** Set for a historical evaluation (quote ages as of this time, not now). */
+  readonly asOf: string | null;
+}
+
+const QUOTE_POLICY = {
+  "per-card": "per-card reads only",
+  any: "per-card reads and supported players-list prices (exploratory)",
+} as const;
+const SPECIAL_POLICY = {
+  "assume-standard":
+    "Icon, Hero and unsettled promo cards scored for chemistry as standard cards (may over- or underestimate chemistry)",
+  exclude: "cards with an unresolved special chemistry type left out",
+} as const;
+
+/** Demonstration data, or a preliminary real sample: always said first. */
+function marketBanner(market: MarketSelection, ctx: MarketReportContext): string[] {
+  if (market.synthetic)
+    return [
+      "*** DEMONSTRATION DATA: fictional players and generated prices, not real market data. ***",
+      "",
+    ];
+  const age =
+    ctx.maxPriceAgeHours < 1
+      ? `${String(Math.round(ctx.maxPriceAgeHours * 60))} min`
+      : `${String(ctx.maxPriceAgeHours)} h`;
+  return [
+    "*** PRELIMINARY: real cards from a bounded market sample, not the whole transfer market. ***",
+    "*** Your club data is partial: a suggestion may be a player you already own elsewhere. ***",
+    ...(ctx.asOf
+      ? [`*** HISTORICAL: quote ages are as of ${ctx.asOf}, not now; these are past prices. ***`]
+      : []),
+    `Quotes: ${QUOTE_POLICY[ctx.quoteQuality]}; older than ${age} ${ctx.stale === "exclude" ? "excluded" : "flagged"}.`,
+    `Special cards: ${SPECIAL_POLICY[ctx.special]}.`,
+    "",
+  ];
+}
+
+/** Evidence notes for one real purchase. */
+function purchaseEvidence(a: AcceptedCandidate): string {
+  const c = a.candidate;
+  const parts = [
+    `${a.ageHours < 1 ? `${String(Math.round(a.ageHours * 60))} min` : `${a.ageHours.toFixed(1)} h`} old${a.stale ? ", STALE" : ""}`,
+  ];
+  if (c.price.exact === true) parts.push("per-card read");
+  else if (c.price.exact === false) parts.push("players-list price, no listings of its own");
+  if (c.positionsEvidence === "primary-only") parts.push("main position only (others unknown)");
+  else if (c.positionsEvidence === "primary-and-filter")
+    parts.push("extra position from a documented position filter");
+  if (c.classification.basis === "provider" && c.classification.value !== "standard")
+    parts.push(
+      `special type unresolved (provider: ${c.classification.value === "unknown" ? "promo" : c.classification.value}), chemistry as a standard card`,
+    );
+  return parts.join(", ");
+}
 const sec = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 
 const PROOF_OBJECTIVE = {
@@ -69,8 +130,9 @@ export function formatTransfers(
   run: TransferRun,
   market: MarketSelection,
   owned: ReadonlyMap<number, OwnedPlayer>,
-  maxPriceAgeHours: number,
+  ctx: MarketReportContext,
 ): string {
+  const maxPriceAgeHours = ctx.maxPriceAgeHours;
   const label = (key: number): string => {
     if (key > 0) return `#${String(key)} ${cardLabel(owned.get(key), key)}`;
     const a: AcceptedCandidate | undefined = market.accepted[-key - 1];
@@ -80,17 +142,20 @@ export function formatTransfers(
   };
   const p = run.plan;
   const lines: string[] = [];
-  if (market.synthetic)
-    lines.push(
-      "*** DEMONSTRATION DATA: fictional players and generated prices, not real market data. ***",
-      "",
-    );
+  lines.push(...marketBanner(market, ctx));
   const stale = market.accepted.filter((a) => a.stale).length;
   lines.push(
     `Market: ${market.source} (${market.platform}). ${String(market.accepted.length)} candidates` +
       ` (${String(stale)} with quotes older than ${String(maxPriceAgeHours)} h, flagged);` +
       ` ${String(market.rejected.length)} rejected, ${String(market.otherPlatform)} on another platform,` +
-      ` ${String(market.excludedStale)} excluded as stale, ${String(market.alreadyOwned.length)} already owned.`,
+      ` ${String(market.excludedStale)} excluded as stale,` +
+      (market.excludedInexact > 0
+        ? ` ${String(market.excludedInexact)} left out (players-list price only),`
+        : "") +
+      (market.excludedSpecial > 0
+        ? ` ${String(market.excludedSpecial)} left out (special type unresolved),`
+        : "") +
+      ` ${String(market.alreadyOwned.length)} already owned.`,
     `Budget ${coins(p.budget.coins)} coins, at most ${String(p.budget.maxPurchases)} purchase(s)` +
       (p.budget.priceBuffer > 0
         ? `; safety buffer ${String(Math.round(p.budget.priceBuffer * 100))}% (the budget counts quotes plus the buffer, rounded up).`
@@ -112,7 +177,11 @@ export function formatTransfers(
     lines.push("Purchases (quoted prices, not guaranteed):");
     for (const b of p.purchases) {
       const a = market.accepted[-b.key - 1];
-      const age = a ? `${a.ageHours.toFixed(0)} h old${a.stale ? ", STALE" : ""}` : "";
+      const age = a
+        ? market.synthetic
+          ? `${a.ageHours < 1 ? `${String(Math.round(a.ageHours * 60))} min` : `${a.ageHours.toFixed(0)} h`} old${a.stale ? ", STALE" : ""}`
+          : purchaseEvidence(a)
+        : "";
       lines.push(
         `  ${b.slotId.padEnd(5)} ${label(b.key)}  ${coins(b.price)} coins` +
           (b.budgeted !== b.price ? ` (budgeted ${coins(b.budgeted)})` : "") +
@@ -162,13 +231,13 @@ export function formatTransfers(
 }
 
 /** The budget frontier (its own run). */
-export function formatFrontier(run: FrontierRun, market: MarketSelection): string {
+export function formatFrontier(
+  run: FrontierRun,
+  market: MarketSelection,
+  ctx: MarketReportContext,
+): string {
   const lines: string[] = [];
-  if (market.synthetic)
-    lines.push(
-      "*** DEMONSTRATION DATA: fictional players and generated prices, not real market data. ***",
-      "",
-    );
+  lines.push(...marketBanner(market, ctx));
   lines.push(
     `Budget frontier: at most ${String(run.maxPurchases)} purchase(s)` +
       (run.priceBuffer > 0 ? `, safety buffer ${String(Math.round(run.priceBuffer * 100))}%` : "") +

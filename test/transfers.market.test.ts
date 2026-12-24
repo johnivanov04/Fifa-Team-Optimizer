@@ -163,13 +163,16 @@ describe("platforms, freshness and ownership", () => {
     expect(excluded.excludedStale).toBe(1);
   });
 
+  /** A real (provider) candidate: real markets reject synthetic ones. */
+  const real = () => one({ classification: { value: "standard", basis: "provider" } });
+
   it("does not offer a real card version the club already owns", () => {
-    const r = selectMarket({ ...dataset([one()]), synthetic: false }, policy(), {
-      resourceIds: new Set([one().resourceId]),
+    const r = selectMarket({ ...dataset([real()]), synthetic: false }, policy(), {
+      resourceIds: new Set([real().resourceId]),
     });
     if (!r.ok) throw new Error(r.problems.join("; "));
     expect(r.market.accepted).toEqual([]);
-    expect(r.market.alreadyOwned).toEqual([one().candidateId]);
+    expect(r.market.alreadyOwned).toEqual([real().candidateId]);
   });
 
   it("rejects a synthetic candidate that shares any identity with an owned card", () => {
@@ -186,12 +189,12 @@ describe("platforms, freshness and ownership", () => {
       );
     }
     // A real candidate of an owned player (another version) stays available.
-    const real = selectMarket({ ...dataset([one()]), synthetic: false }, policy(), {
+    const otherVersion = selectMarket({ ...dataset([real()]), synthetic: false }, policy(), {
       resourceIds: new Set<number>(),
-      assetIds: new Set([one().assetId]),
+      assetIds: new Set([real().assetId]),
     });
-    if (!real.ok) throw new Error(real.problems.join("; "));
-    expect(real.market.accepted).toHaveLength(1);
+    if (!otherVersion.ok) throw new Error(otherVersion.problems.join("; "));
+    expect(otherVersion.market.accepted).toHaveLength(1);
   });
 });
 

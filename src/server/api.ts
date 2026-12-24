@@ -18,7 +18,7 @@ import type {
 } from "../optimizer/types.js";
 import type { PlayerScore, ScoringMode } from "../scoring/types.js";
 import type { StylePolicy } from "../scoring/styleRecommendations.js";
-import type { MarketPlatform } from "../transfers/market.js";
+import type { MarketPlatform, QuoteQuality, SpecialPolicy } from "../transfers/market.js";
 import type { FrontierRun, TransferRun } from "../transfers/plan.js";
 
 export type { StylePolicy } from "../scoring/styleRecommendations.js";
@@ -457,10 +457,27 @@ export interface TransferRequestDto {
   readonly priceBufferPct: 0 | 5 | 10 | 20;
   /** The whole job's search limit, shared by its stages. */
   readonly timeLimitMs: number;
+  /**
+   * "demo": the demonstration market (fictional). "real": the imported real
+   * market. Plans saved before Phase 7B-A have no value: they used "demo".
+   */
+  readonly market?: MarketKind;
+  /**
+   * Real markets: "per-card" (default) uses only the provider's per-card
+   * reads; "any" also uses players-list prices that the card's per-card read
+   * supports (exploratory). Plans saved before Phase 7B-A2 have no value.
+   */
+  readonly quoteQuality?: QuoteQuality;
+  /** Real markets: unresolved special cards scored as standard (default) or left out. */
+  readonly specialPolicy?: SpecialPolicy;
 }
+
+export type MarketKind = "demo" | "real";
 
 /** The local market dataset, validated against the current club and policy. */
 export interface MarketSummaryDto {
+  /** Which market was asked for. Older saved plans have no value (demonstration). */
+  readonly kind?: MarketKind;
   /** False when there is no usable market file (see `problem`). */
   readonly available: boolean;
   readonly problem: string | null;
@@ -480,9 +497,44 @@ export interface MarketSummaryDto {
   }[];
   readonly otherPlatform: number;
   readonly excludedStale: number;
+  /** Left out by the per-card quote policy (players-list price only). */
+  readonly excludedInexact?: number;
+  /** Left out because their special chemistry type is unresolved. */
+  readonly excludedSpecial?: number;
+  /** Rejected candidates counted by reason. */
+  readonly rejectedReasons?: Readonly<Record<string, number>>;
   readonly alreadyOwned: number;
   readonly maxPriceAgeHours: number;
   readonly stalePolicy: "flag" | "exclude";
+  readonly quoteQuality?: QuoteQuality;
+  readonly specialPolicy?: SpecialPolicy;
+  /** When quote ages were computed (the server's clock). */
+  readonly evaluatedAt?: string;
+  /**
+   * Set when the market exists but no candidate is usable under the chosen
+   * policy (for example no quote is fresh enough). Nothing is planned then:
+   * stale or demonstration prices are never used instead.
+   */
+  readonly emptyReason?: string | null;
+  /** Real imports: when and how the candidates were retrieved (null otherwise). */
+  readonly realImport?: {
+    readonly importId: string;
+    readonly importedAt: string;
+    readonly requestsMade: number;
+    /** Observation times of the accepted quotes. */
+    readonly oldestQuoteAt: string | null;
+    readonly newestQuoteAt: string | null;
+    /** Accepted candidates by price source (dedicated endpoint, list quote, list summary). */
+    readonly priceSources: Readonly<Record<string, number>>;
+    /** Accepted quotes that are the provider's players-list price (no listings or range). */
+    readonly listPriceOnly: number;
+    /** Accepted candidates whose eligible positions are their main position only. */
+    readonly primaryOnlyPositions: number;
+    /** Accepted candidates without detailed attributes. */
+    readonly withoutDetail: number;
+    /** Accepted candidates the provider labels as special (icon, hero, promo). */
+    readonly providerSpecial: number;
+  } | null;
 }
 
 export interface MarketCandidateDto {
@@ -514,7 +566,13 @@ export interface MarketCandidateDto {
     readonly kind: "quoted";
     readonly ageHours: number;
     readonly stale: boolean;
+    /** Real markets: which provider read the quote came from. */
+    readonly source?: string;
+    /** Real markets: false when the quote is the provider's players-list price, not a per-card read. */
+    readonly exact?: boolean;
   };
+  /** How complete `eligible` is ("primary-only": the main position only). */
+  readonly positionsEvidence?: string;
   readonly provenance: { readonly source: string; readonly note: string | null };
   /** The chemistry style assumed for this purchase, as listed (null: none). */
   readonly chemistryStyleId: number | null;
@@ -579,7 +637,10 @@ export type JobState =
 export interface JobProgressDto {
   readonly formationId: string;
   readonly nodes: number;
+  /** Best lineup objective so far; null during a transfer cost stage. */
   readonly incumbent: number | null;
+  /** Transfer cost stage: the cheapest spend found so far, in budgeted coins. */
+  readonly spend?: { readonly coins: number; readonly purchases: number };
   /** Transfer jobs: the stage being searched (step 0: the shared owned-only XI). */
   readonly stage?: { readonly step: number; readonly steps: number; readonly label: string };
 }

@@ -3,7 +3,7 @@
  */
 import { z } from "zod";
 import { SCORING_MODES } from "../scoring/types.js";
-import { MARKET_PLATFORMS } from "../transfers/market.js";
+import { MARKET_PLATFORMS, QUOTE_QUALITIES, SPECIAL_POLICIES } from "../transfers/market.js";
 import { ClassificationSchema, MAX_BUDGET_MS, MAX_FRONTIER_MS, MIN_BUDGET_MS } from "./state.js";
 
 const itemId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -118,6 +118,7 @@ export const SaveSquadRequestSchema = z.strictObject({
 // --- transfers (Phase 7A) -----------------------------------------------------------
 
 const platform = z.enum(MARKET_PLATFORMS);
+export const MARKET_KINDS = ["demo", "real"] as const;
 const coins = z.number().int().min(0).max(100_000_000);
 
 export const TransferRequestSchema = z.strictObject({
@@ -139,13 +140,20 @@ export const TransferRequestSchema = z.strictObject({
   budget: coins,
   maxPurchases: z.number().int().min(0).max(11),
   platform,
+  /** At least one minute (real markets default to 15 minutes, the provider's threshold). */
   maxPriceAgeHours: z
     .number()
-    .min(1)
+    .min(1 / 60)
     .max(24 * 365),
   stalePolicy: z.enum(["flag", "exclude"]),
   /** One plan, or the budget frontier (the default budgets plus this one): separate jobs. */
   task: z.enum(["plan", "frontier"]).default("plan"),
+  /** Which local market: the demonstration market or the imported real one. Never both. */
+  market: z.enum(MARKET_KINDS).default("demo"),
+  /** Real markets: per-card reads only (default) or also supported players-list prices. */
+  quoteQuality: z.enum(QUOTE_QUALITIES).default("per-card"),
+  /** Real markets: score unresolved special cards as standard (default) or leave them out. */
+  specialPolicy: z.enum(SPECIAL_POLICIES).default("assume-standard"),
   /** Safety buffer on quoted prices, in percent (the budget counts the buffered price). */
   priceBufferPct: z.union([z.literal(0), z.literal(5), z.literal(10), z.literal(20)]).default(0),
   timeLimitMs: z.number().int().min(MIN_BUDGET_MS).max(MAX_FRONTIER_MS),

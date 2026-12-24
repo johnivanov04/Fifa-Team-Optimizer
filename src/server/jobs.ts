@@ -211,6 +211,7 @@ export class JobManager {
           formationId: m.formationId,
           nodes: m.nodes,
           incumbent: m.incumbent,
+          ...(m.spend ? { spend: m.spend } : {}),
           ...(m.stage ? { stage: m.stage } : {}),
         };
         break;

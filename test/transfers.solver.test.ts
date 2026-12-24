@@ -6,6 +6,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { loadHighs, type HighsInstance } from "../src/optimizer/highs.js";
 import { optimizeLineups } from "../src/optimizer/optimize.js";
+import { decodeSpendKey, spendKey } from "../src/optimizer/search.js";
 import type { OptimizerCard, SolverChoice } from "../src/optimizer/types.js";
 import {
   frontierMetrics,
@@ -782,4 +783,59 @@ describe("budget frontier", () => {
       { increase: 0.3, coins: 117_000, affordable: false },
     ]);
   });
+});
+
+describe("search progress during the cheapest-plan stage", () => {
+  it("decodes the solver's internal cost back into coins and purchases", () => {
+    for (const s of [
+      { coins: 0, purchases: 0 },
+      { coins: 143_500, purchases: 2 },
+      { coins: 1, purchases: 11 },
+    ])
+      expect(decodeSpendKey(spendKey(s))).toEqual(s);
+    // A solver value carries floating-point noise; it is rounded first.
+    expect(decodeSpendKey(spendKey({ coins: 120_400, purchases: 3 }) + 1e-7)).toEqual({
+      coins: 120_400,
+      purchases: 3,
+    });
+  });
+
+  for (const solver of ["branch-and-bound", "highs"] as const)
+    it(`${solver}: reports spending, never the internal negative cost as the best objective`, () => {
+      const seen: { stage: string; incumbent: number | null; spend: unknown }[] = [];
+      let stage = "";
+      for (const seed of [1, 3, 6]) {
+        const { owned, market } = transferPool(seed);
+        planTransfers({
+          config: config(solver, {
+            onProgress: (p) => {
+              seen.push({ stage, incumbent: p.incumbent, spend: p.spend });
+            },
+          }),
+          owned,
+          market,
+          budget: { coins: 150_000, maxPurchases: 5 },
+          onStage: (s) => {
+            stage = s;
+          },
+        });
+      }
+      // HiGHS reports from its first callback on; branch-and-bound reports every
+      // 1,024 nodes, which these small pools may never reach.
+      if (solver === "highs") expect(seen.some((e) => e.stage === "cheapest")).toBe(true);
+      for (const e of seen) {
+        if (e.stage === "cheapest") {
+          expect(e.incumbent).toBeNull();
+          if (e.spend !== null && e.spend !== undefined) {
+            const sp = e.spend as { coins: number; purchases: number };
+            expect(sp.coins).toBeGreaterThanOrEqual(0);
+            expect(sp.coins).toBeLessThanOrEqual(150_000);
+            expect(Number.isInteger(sp.purchases)).toBe(true);
+          }
+        } else {
+          expect(e.spend ?? null).toBeNull();
+          if (e.incumbent !== null) expect(e.incumbent).toBeGreaterThan(0);
+        }
+      }
+    });
 });

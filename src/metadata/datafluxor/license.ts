@@ -27,6 +27,13 @@ export const LICENSE_SCOPES = [
   "derived-metrics",
   /** Retrieving catalogue pages beyond the user's own cards. */
   "catalogue-mirror",
+  /**
+   * Retrieving prospective transfer candidates through documented, filtered
+   * catalogue queries (a bounded sample, not a catalogue mirror).
+   */
+  "market-candidates",
+  /** Retrieving and caching console and PC market prices. */
+  "market-prices",
 ] as const;
 export type LicenseScope = (typeof LICENSE_SCOPES)[number];
 
@@ -45,6 +52,28 @@ const NotEstablishedSchema = z.strictObject({
   status: z.literal("not-established"),
   note: text.exactOptional(),
 });
+
+/**
+ * A later written update from the provider that changes what the grant
+ * covers. Recorded as received; nothing in it is inferred.
+ */
+const AmendmentSchema = z.strictObject({
+  /** When the provider's update was received (ISO 8601 with offset). */
+  receivedAt: z.iso.datetime({ offset: true }),
+  /** Where it is recorded (e.g. "support reply, reference …"). */
+  documentRef: text,
+  supportReference: text.exactOptional(),
+  /** Scopes this update newly covers. */
+  addsScopes: z.array(z.enum(LICENSE_SCOPES)).min(1),
+  /** Uses the provider confirmed, in plain language. */
+  permits: z.array(text).min(1),
+  conditions: z.array(text).exactOptional(),
+  prohibitions: z.array(text).exactOptional(),
+  /** Uses the provider permits but this configuration deliberately does not enable. */
+  notAuthorizedHere: z.array(text).exactOptional(),
+  unresolved: z.array(text).exactOptional(),
+});
+export type LicenseAmendment = z.infer<typeof AmendmentSchema>;
 
 const GrantedSchema = z.strictObject({
   provider: z.literal("datafluxor"),
@@ -76,6 +105,8 @@ const GrantedSchema = z.strictObject({
   notAuthorizedHere: z.array(text).exactOptional(),
   /** Questions the grant leaves open (e.g. upstream provenance). */
   unresolved: z.array(text).exactOptional(),
+  /** Later provider updates, oldest first. Every added scope must also be in `scopes`. */
+  amendments: z.array(AmendmentSchema).exactOptional(),
   /** The user reviewed the grant. Must be literally true. */
   confirmedByUser: z.literal(true),
   /** Test configurations: may only authorize synthetic fixture transports. */
@@ -144,6 +175,13 @@ export function evaluateLicense(config: unknown, check: LicenseCheck): LicenseDe
     reasons.push(`The grant is recorded as of ${license.recordedAt}.`);
   if (license.expiresAt !== undefined && license.expiresAt < today) {
     reasons.push(`The grant expired on ${license.expiresAt}.`);
+  }
+  for (const a of license.amendments ?? []) {
+    if (a.receivedAt.slice(0, 10) > today)
+      reasons.push(`An amendment is dated in the future (${a.receivedAt}).`);
+    const notListed = a.addsScopes.filter((s) => !license.scopes.includes(s));
+    if (notListed.length > 0)
+      reasons.push(`An amendment adds scopes not listed in "scopes": ${notListed.join(", ")}.`);
   }
   const needed = [...new Set([...REQUIRED_SCOPES, ...(check.scopes ?? [])])];
   const missing = needed.filter((s) => !license.scopes.includes(s));

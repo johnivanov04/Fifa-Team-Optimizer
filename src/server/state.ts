@@ -145,6 +145,11 @@ export function isValidResultId(id: string): boolean {
 
 /** Local market dataset, relative to the data directory (git-ignored like all of it). */
 export const MARKET_FILE = "market/market.json";
+/**
+ * The imported real market (written only by the CLI's datafluxor-market-import;
+ * the server reads it and never writes it). Kept apart from the demonstration market.
+ */
+export const REAL_MARKET_FILE = "market/datafluxor/market.json";
 
 /** A saved hypothetical transfer plan: the full view at the time, never applied to the club. */
 export interface StoredTransferPlan {
@@ -166,6 +171,7 @@ export class AppState {
   readonly #stylesDir: string;
   readonly #plansDir: string;
   readonly #marketFile: string;
+  readonly #realMarketFile: string;
 
   constructor(dataDir: string) {
     this.#dir = join(dataDir, "app");
@@ -175,19 +181,25 @@ export class AppState {
     this.#stylesDir = join(this.#dir, "chemistry-styles");
     this.#plansDir = join(this.#dir, "transfer-plans");
     this.#marketFile = join(dataDir, MARKET_FILE);
+    this.#realMarketFile = join(dataDir, REAL_MARKET_FILE);
   }
 
   // --- transfer market and hypothetical plans (Phase 7A) ----------------------------
 
-  /** The local market dataset as stored (unvalidated): missing, unreadable JSON, or data. */
-  async market(): Promise<
+  /**
+   * A local market dataset as stored (unvalidated): missing, unreadable JSON,
+   * or data. "demo" is the demonstration market, "real" the imported one.
+   */
+  async market(
+    kind: "demo" | "real" = "demo",
+  ): Promise<
     | { readonly state: "missing" }
     | { readonly state: "invalid" }
     | { readonly state: "ok"; readonly data: unknown }
   > {
     let text: string;
     try {
-      text = await readFile(this.#marketFile, "utf8");
+      text = await readFile(kind === "real" ? this.#realMarketFile : this.#marketFile, "utf8");
     } catch {
       return { state: "missing" };
     }

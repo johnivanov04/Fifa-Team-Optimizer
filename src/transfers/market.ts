@@ -28,6 +28,16 @@ export type MarketPlatform = (typeof MARKET_PLATFORMS)[number];
 
 /** Default price freshness: older quotes are flagged stale. */
 export const DEFAULT_MAX_PRICE_AGE_HOURS = 24;
+/**
+ * Real (imported) markets: the provider marks a quote stale after 15
+ * minutes, so real plans default to that threshold, exclude stale quotes and
+ * use per-card reads only. Explicit settings override each default.
+ */
+export const REAL_MARKET_DEFAULTS = {
+  maxPriceAgeHours: 0.25,
+  stale: "exclude",
+  quoteQuality: "per-card",
+} as const;
 
 const Id = z.number().int().positive();
 const Attr = z.number().int().min(1).max(99);
@@ -87,7 +97,25 @@ export const MarketCandidateSchema = z.strictObject({
   playStyles: z.strictObject({
     base: z.array(z.number().int().nonnegative()).max(20),
     plus: z.array(z.number().int().nonnegative()).max(10),
+    /**
+     * PlayStyle names as the provider publishes them, when the listing has
+     * no EA codes. Scored only in experimental mode, and only for names the
+     * frozen reference maps (as inferred), exactly as for owned cards.
+     */
+    names: z
+      .strictObject({
+        base: z.array(z.string().min(1).max(60)).max(20),
+        plus: z.array(z.string().min(1).max(60)).max(10),
+      })
+      .exactOptional(),
   }),
+  /**
+   * How complete `positions.eligible` is. "complete": every eligible
+   * position is known. "primary-only": only the main position is known.
+   * "primary-and-filter": the main position plus positions a documented
+   * position filter confirmed. Unknown positions are never added.
+   */
+  positionsEvidence: z.enum(["complete", "primary-only", "primary-and-filter"]).exactOptional(),
   /**
    * The chemistry style on the listing, when the quote records one. Null: no
    * style is assumed (no boosts with equipped styles). A price never includes
@@ -102,10 +130,40 @@ export const MarketCandidateSchema = z.strictObject({
     observedAt: z.iso.datetime({ offset: true }),
     /** Always a quote: what the card was listed or sold for, not a guaranteed price. */
     kind: z.literal("quoted"),
+    /** Which provider read the quote came from (real markets). */
+    source: z.enum(["prices-endpoint", "list-quote", "list-summary"]).exactOptional(),
+    /** Age the provider reported when the quote was retrieved. */
+    ageSecondsAtRetrieval: z.number().int().nonnegative().exactOptional(),
+    /** The provider holds a newer, unconfirmed read; this is the last confirmed one. */
+    unconfirmed: z.boolean().exactOptional(),
+    /**
+     * Real markets: true for the provider's per-card read (with listings and
+     * a price range), false for its coarser players-list price. Unset for
+     * demonstration data.
+     */
+    exact: z.boolean().exactOptional(),
+    /**
+     * Real markets: the provider's latest per-card read for this market (its
+     * listings and EA price range), recorded beside the quote so the quote
+     * can be checked against it. See `quoteSupport`.
+     */
+    perCardRead: z
+      .strictObject({
+        observedAt: z.iso.datetime({ offset: true }).exactOptional(),
+        lowest: z.number().int().nonnegative(),
+        listings: z.number().int().nonnegative(),
+        rangeMin: z.number().int().nonnegative(),
+        rangeMax: z.number().int().nonnegative(),
+        atRangeMax: z.boolean(),
+        withheld: z.boolean(),
+      })
+      .exactOptional(),
   }),
   provenance: z.strictObject({
     source: z.string().min(1).max(80),
     note: z.string().max(300).nullable(),
+    /** Provider's own card id (never an EA id). */
+    providerCardId: z.number().int().positive().exactOptional(),
   }),
 });
 export type MarketCandidate = z.infer<typeof MarketCandidateSchema>;
@@ -116,6 +174,17 @@ export const MarketDatasetSchema = z.strictObject({
   synthetic: z.boolean(),
   source: z.string().min(1).max(120),
   generatedAt: z.iso.datetime({ offset: true }),
+  /** Real imports: how and when the candidates were retrieved. */
+  import: z
+    .strictObject({
+      provider: z.string().min(1).max(40),
+      importId: z.string().min(1).max(80),
+      importedAt: z.iso.datetime({ offset: true }),
+      requestsMade: z.number().int().nonnegative(),
+      platforms: z.array(z.enum(MARKET_PLATFORMS)).min(1),
+      note: z.string().max(500),
+    })
+    .exactOptional(),
   candidates: z.array(z.unknown()).max(50_000),
 });
 export type MarketDataset = Omit<z.infer<typeof MarketDatasetSchema>, "candidates"> & {
@@ -129,6 +198,73 @@ export interface MarketPolicy {
   /** "flag" (default): keep stale quotes and say so. "exclude": drop them. */
   readonly stale: "flag" | "exclude";
   readonly nowEpochMs: number;
+  /**
+   * "per-card": in a real market, use only quotes the provider marks as a
+   * per-card read (`price.exact` true); players-list prices and unflagged
+   * quotes are left out. "any" (default here): use every valid quote.
+   * Demonstration quotes are never affected.
+   */
+  readonly quoteQuality?: QuoteQuality;
+  /** Default "assume-standard". */
+  readonly special?: SpecialPolicy;
+}
+
+export const QUOTE_QUALITIES = ["per-card", "any"] as const;
+export type QuoteQuality = (typeof QUOTE_QUALITIES)[number];
+
+/**
+ * Candidates whose special chemistry type is unresolved: real cards the
+ * provider labels Icon, Hero, or a promo group that does not settle the
+ * type. "assume-standard" (default) scores them as standard cards for
+ * chemistry, which may over- or underestimate chemistry; "exclude" leaves
+ * them out. Demonstration candidates are unaffected.
+ */
+export const SPECIAL_POLICIES = ["assume-standard", "exclude"] as const;
+export type SpecialPolicy = (typeof SPECIAL_POLICIES)[number];
+
+/** Why a quote is not supported by the provider's own per-card evidence. */
+export type QuoteProblem = "list-without-listing" | "list-outside-range" | "at-ea-maximum";
+export const QUOTE_PROBLEM_TEXT: Record<QuoteProblem, string> = {
+  "list-without-listing":
+    "a players-list price that the card's last per-card read does not support (nothing listed, no EA price range)",
+  "list-outside-range": "a players-list price outside the card's EA price range",
+  "at-ea-maximum": "the lowest listing is at the card's EA maximum price (ambiguous)",
+};
+
+/**
+ * Checks a real quote against the provider's per-card evidence. A per-card
+ * read is supported unless its lowest listing sits at the EA maximum. A
+ * players-list price is supported only when the card's last per-card read on
+ * the same market found listings and an EA price range, and the price lies
+ * inside that range. Quotes without an exactness flag (demonstration data)
+ * are not checked.
+ */
+export function quoteSupport(q: {
+  readonly coins: number;
+  readonly exact?: boolean | null | undefined;
+  readonly perCardRead?:
+    | {
+        readonly lowest: number;
+        readonly listings: number;
+        readonly rangeMin: number;
+        readonly rangeMax: number;
+        readonly atRangeMax: boolean;
+      }
+    | null
+    | undefined;
+}): QuoteProblem | null {
+  const r = q.perCardRead ?? null;
+  if (q.exact === true) return r?.atRangeMax === true ? "at-ea-maximum" : null;
+  if (q.exact !== false) return null;
+  if (r === null || r.lowest <= 0 || r.listings === 0 || r.rangeMax <= 0)
+    return "list-without-listing";
+  if (q.coins < r.rangeMin || q.coins > r.rangeMax) return "list-outside-range";
+  return null;
+}
+
+/** A real candidate whose special chemistry type the provider label does not settle. */
+export function unresolvedSpecial(c: MarketCandidate): boolean {
+  return c.classification.basis === "provider" && c.classification.value !== "standard";
 }
 
 export interface AcceptedCandidate {
@@ -153,6 +289,10 @@ export interface MarketSelection {
   readonly otherPlatform: number;
   /** Valid candidates dropped as stale ("exclude" policy). */
   readonly excludedStale: number;
+  /** Valid candidates whose only quote is a players-list price ("per-card" policy). */
+  readonly excludedInexact: number;
+  /** Valid candidates left out because their special chemistry type is unresolved. */
+  readonly excludedSpecial: number;
   /** Valid candidates whose exact version is already owned (nothing to buy). */
   readonly alreadyOwned: readonly string[];
 }
@@ -173,6 +313,8 @@ export function candidateProblems(c: MarketCandidate, nowEpochMs: number): strin
     out.push("the preferred position is not among the eligible positions");
   if (new Set(eligible).size !== eligible.length) out.push("eligible positions repeat");
   const gk = eligible.includes("GK");
+  const support = quoteSupport(c.price);
+  if (support !== null) out.push(QUOTE_PROBLEM_TEXT[support]);
   if (gk && eligible.length > 1) out.push("a goalkeeper card lists outfield positions");
   if (gk !== (c.face.kind === "goalkeeper"))
     out.push("face attributes do not match the card's positions (goalkeeper vs outfield)");
@@ -219,6 +361,8 @@ export function selectMarket(
   const versions = new Set<number>();
   let otherPlatform = 0;
   let excludedStale = 0;
+  let excludedInexact = 0;
+  let excludedSpecial = 0;
   ds.data.candidates.forEach((item, index) => {
     const parsed = MarketCandidateSchema.safeParse(item);
     const ref =
@@ -242,6 +386,11 @@ export function selectMarket(
       (owned.resourceIds.has(c.resourceId) || owned.assetIds?.has(c.assetId) === true)
     )
       reasons.push("a synthetic candidate shares an identity with an owned card");
+    // One market, one kind: demonstration and real candidates never mix.
+    if (ds.data.synthetic && c.classification.basis === "provider")
+      reasons.push("a provider (real) candidate in a demonstration market");
+    if (!ds.data.synthetic && c.classification.basis === "synthetic")
+      reasons.push("a synthetic candidate in a real market");
     if (reasons.length > 0) {
       rejected.push({ ref, reasons });
       return;
@@ -254,6 +403,16 @@ export function selectMarket(
     versions.add(c.resourceId);
     if (owned.resourceIds.has(c.resourceId)) {
       alreadyOwned.push(c.candidateId);
+      return;
+    }
+    // Per-card policy: a real quote counts only when the provider marks it as
+    // a per-card read; one without the flag is not assumed to be one.
+    if (policy.quoteQuality === "per-card" && !ds.data.synthetic && c.price.exact !== true) {
+      excludedInexact++;
+      return;
+    }
+    if (policy.special === "exclude" && unresolvedSpecial(c)) {
+      excludedSpecial++;
       return;
     }
     const ageHours = (policy.nowEpochMs - Date.parse(c.price.observedAt)) / 3_600_000;
@@ -274,6 +433,8 @@ export function selectMarket(
       rejected,
       otherPlatform,
       excludedStale,
+      excludedInexact,
+      excludedSpecial,
       alreadyOwned,
     },
   };
@@ -304,6 +465,17 @@ export function candidateScoringCard(c: MarketCandidate, o: CandidateScoringOpti
         ? { code, label: null }
         : { code, label: name, evidence: "inferred" };
     });
+  // Provider names (real listings without EA codes): only names the reference
+  // maps to exactly one code are scored, as inferred; the rest are dropped.
+  const byName = new Map<string, number | null>();
+  for (const [code, name] of inferred ?? []) byName.set(name, byName.has(name) ? null : code);
+  const named = (names: readonly string[] | undefined): CodeRef[] =>
+    (names ?? []).flatMap((name) => {
+      const code = byName.get(name);
+      return code === undefined || code === null
+        ? []
+        : [{ code, label: name, evidence: "inferred" as const }];
+    });
   const exclusions: Partial<Record<ComponentId, string>> = {};
   if (o.mode === "enhanced-conservative")
     exclusions.playstyles =
@@ -322,7 +494,10 @@ export function candidateScoringCard(c: MarketCandidate, o: CandidateScoringOpti
     eligiblePositions: c.positions.eligible,
     face: c.face,
     detailed: enhanced ? detailed : null,
-    playStyles: { base: refs(c.playStyles.base), plus: refs(c.playStyles.plus) },
+    playStyles: {
+      base: [...refs(c.playStyles.base), ...named(c.playStyles.names?.base)],
+      plus: [...refs(c.playStyles.plus), ...named(c.playStyles.names?.plus)],
+    },
     roles: { plus: [], plusPlus: [] },
     skillMoves: null,
     weakFoot: null,

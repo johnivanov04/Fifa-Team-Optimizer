@@ -81,6 +81,7 @@ import {
   runDataFluxorImport,
   type DataFluxorIO,
 } from "./datafluxorImport.js";
+import { DEFAULT_REAL_MARKET_DIR, runMarketImport } from "./datafluxorMarketImport.js";
 import {
   DEFAULT_LICENSE_PATH,
   evaluateLicense,
@@ -98,8 +99,10 @@ import {
   candidateOptimizerCards,
   DEFAULT_MAX_PRICE_AGE_HOURS,
   MARKET_PLATFORMS,
+  REAL_MARKET_DEFAULTS,
   selectMarket,
   type MarketPlatform,
+  type QuoteQuality,
 } from "../transfers/market.js";
 import {
   FRONTIER_BUDGETS,
@@ -161,6 +164,12 @@ export const EXIT_OK = 0;
 export const EXIT_IMPORT_ERRORS = 1;
 /** Bad usage, unreadable input (report), or unknown snapshot. */
 export const EXIT_USAGE = 2;
+/**
+ * transfers: a real market has no usable candidate under the chosen policy
+ * (for example every quote is older than the freshness threshold). Nothing
+ * is planned; stale or demonstration prices are never substituted.
+ */
+export const EXIT_NO_CANDIDATES = 3;
 
 export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [options]
        fc27-club import <club.json> [more pages...] [options]
@@ -183,6 +192,7 @@ export const USAGE = `Usage: fc27-club report <club.json> [more pages...] [optio
        fc27-club optimize [options]
        fc27-club import-plan [options]
        fc27-club datafluxor-import [options]
+       fc27-club datafluxor-market-import [--dry-run | --approve-requests <n> | --from-saved <dir>]
        fc27-club transfers --market <file> --budget <coins> [options]
        fc27-club market-demo --out <file> [--size <n>] [--platform console|pc]
 
@@ -229,6 +239,14 @@ Commands:
               need a granted license, a request ledger, DATAFLUXOR_API_KEY
               and --approve-requests covering the plan's hard maximum.
               --from-saved rebuilds from locally saved responses (no request).
+  datafluxor-market-import
+              Retrieve a bounded sample of REAL transfer candidates and quoted
+              console/PC prices from DataFluxor into ${DEFAULT_REAL_MARKET_DIR}/
+              (separate from the demonstration market). --dry-run prints the
+              plan; live requests need a license covering the market scopes,
+              the request ledger, DATAFLUXOR_API_KEY and --approve-requests
+              covering the plan's hard maximum. --from-saved <dir> rebuilds
+              from a saved import's responses (no request).
 
 Multiple files are merged and de-duplicated by item ID.
 
@@ -328,8 +346,18 @@ Transfers options (also every optimize option except --count, --min-different,
   --max-purchases <n>      At most n purchases (0-11, default 3).
   --platform <p>           console (default) or pc; other platforms' prices are
                            never mixed in.
-  --max-price-age <hours>  Quotes older than this are stale (default 24).
-  --stale <policy>         flag (default: use, but mark) or exclude.
+  --max-price-age <hours>  Quotes older than this are stale (default 24 for the
+                           demonstration market, 0.25 = 15 minutes for a real one).
+  --stale <policy>         flag (use, but mark) or exclude. Default: flag for the
+                           demonstration market, exclude for a real one.
+  --quotes <quality>       Real markets: per-card (default: only the provider's
+                           per-card reads) or any (also its players-list prices
+                           that the card's per-card read supports; exploratory).
+  --special <policy>       Real markets: assume-standard (default: Icon, Hero and
+                           unsettled promo cards are scored for chemistry as
+                           standard cards) or exclude (leave them out).
+  --as-of <time>           Evaluate quote ages as of this ISO time instead of
+                           now (historical research; reported as historical).
   --frontier               Plan at several budgets instead of one (default
                            0,25000,50000,100000,150000,250000,500000,1000000
                            plus --budget). A separate, longer run.
@@ -393,7 +421,8 @@ type Command =
   | "transfers"
   | "market-demo"
   | "import-plan"
-  | "datafluxor-import";
+  | "datafluxor-import"
+  | "datafluxor-market-import";
 
 const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
   report: ["expected-total", "diagnostics", "json"],
@@ -540,6 +569,9 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "platform",
     "max-price-age",
     "stale",
+    "quotes",
+    "special",
+    "as-of",
     "frontier",
     "budgets",
     "price-increase",
@@ -570,6 +602,17 @@ const ALLOWED_OPTIONS: Record<Command, readonly string[]> = {
     "strategy",
     "from-saved",
     "init-allowance",
+  ],
+  "datafluxor-market-import": [
+    "store",
+    "snapshot",
+    "license",
+    "cache-dir",
+    "market-dir",
+    "approve-requests",
+    "dry-run",
+    "from-saved",
+    "leagues",
   ],
 };
 
@@ -640,12 +683,18 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
         strategy: { type: "string" },
         "from-saved": { type: "string", multiple: true },
         "init-allowance": { type: "string" },
+        "market-dir": { type: "string" },
+        "dry-run": { type: "boolean" },
+        leagues: { type: "string" },
         market: { type: "string" },
         budget: { type: "string" },
         "max-purchases": { type: "string" },
         platform: { type: "string" },
         "max-price-age": { type: "string" },
         stale: { type: "string" },
+        quotes: { type: "string" },
+        special: { type: "string" },
+        "as-of": { type: "string" },
         frontier: { type: "boolean" },
         budgets: { type: "string" },
         "price-increase": { type: "string" },
@@ -859,6 +908,43 @@ export async function runCli(argv: readonly string[], io: CliIO): Promise<number
           strategy,
           maxPages,
           maxAgeDays: optionalCount(values["max-age-days"], "--max-age-days"),
+          now: io.now ?? (() => new Date()),
+          readFile: io.readFile,
+          stdout: io.stdout,
+          stderr: io.stderr,
+          ...(io.datafluxor ? { network: io.datafluxor } : {}),
+        });
+      }
+      case "datafluxor-market-import": {
+        requireArgs(args, 0, "datafluxor-market-import takes options only");
+        const cacheDir = values["cache-dir"] ?? DEFAULT_DATAFLUXOR_DIR;
+        const saved = values["from-saved"] ?? [];
+        if (saved.length > 1) throw new UsageError("--from-saved takes one import directory.");
+        const dryRun = values["dry-run"] === true;
+        const approve = optionalCount(values["approve-requests"], "--approve-requests");
+        if ((dryRun ? 1 : 0) + (approve !== undefined ? 1 : 0) + (saved.length > 0 ? 1 : 0) > 1)
+          throw new UsageError("Use only one of --dry-run, --approve-requests and --from-saved.");
+        const leagues = values.leagues
+          ?.split(",")
+          .map((x) => x.trim())
+          .filter((x) => x !== "")
+          .map((x) => {
+            if (!/^\d{1,9}$/.test(x) || Number(x) < 1)
+              throw new UsageError("--leagues must be a comma list of league ids.");
+            return Number(x);
+          });
+        const snapshot = await store.resolve(values.snapshot ?? "latest");
+        return await runMarketImport({
+          owned: snapshot.players,
+          snapshotId: snapshot.id,
+          licensePath: values.license ?? DEFAULT_LICENSE_PATH,
+          datafluxorDir: cacheDir,
+          marketDir: values["market-dir"] ?? DEFAULT_REAL_MARKET_DIR,
+          ledgerPath: join(cacheDir, "request-ledger.json"),
+          approveRequests: approve,
+          dryRun,
+          fromSaved: saved[0],
+          leagues,
           now: io.now ?? (() => new Date()),
           readFile: io.readFile,
           stdout: io.stdout,
@@ -1635,6 +1721,9 @@ interface TransferValues extends OptimizeValues {
   readonly platform?: string | undefined;
   readonly "max-price-age"?: string | undefined;
   readonly stale?: string | undefined;
+  readonly quotes?: string | undefined;
+  readonly special?: string | undefined;
+  readonly "as-of"?: string | undefined;
   readonly frontier?: boolean | undefined;
   readonly budgets?: string | undefined;
   readonly "price-increase"?: string | undefined;
@@ -1665,12 +1754,25 @@ async function runTransfersCommand(
     throw new UsageError("transfers plans one formation: give at most one --formation.");
   const platform = parsePlatform(v.platform);
   const ageText = v["max-price-age"];
-  const maxPriceAgeHours = ageText === undefined ? DEFAULT_MAX_PRICE_AGE_HOURS : Number(ageText);
-  if (!Number.isFinite(maxPriceAgeHours) || maxPriceAgeHours <= 0)
+  const ageGiven = ageText === undefined ? undefined : Number(ageText);
+  if (ageGiven !== undefined && (!Number.isFinite(ageGiven) || ageGiven <= 0))
     throw new UsageError("--max-price-age must be a positive number of hours.");
-  const stale = v.stale ?? "flag";
-  if (stale !== "flag" && stale !== "exclude")
+  if (v.stale !== undefined && v.stale !== "flag" && v.stale !== "exclude")
     throw new UsageError('--stale must be "flag" or "exclude".');
+  if (v.quotes !== undefined && v.quotes !== "any" && v.quotes !== "per-card")
+    throw new UsageError('--quotes must be "any" or "per-card".');
+  const special = v.special ?? "assume-standard";
+  if (special !== "assume-standard" && special !== "exclude")
+    throw new UsageError('--special must be "assume-standard" or "exclude".');
+  const asOfText = v["as-of"];
+  const asOfMs = asOfText === undefined ? undefined : Date.parse(asOfText);
+  if (
+    asOfMs !== undefined &&
+    (!Number.isFinite(asOfMs) || !/[zZ]|[+-]\d\d:\d\d$/.test(asOfText ?? ""))
+  )
+    throw new UsageError(
+      "--as-of must be an ISO time with a time zone, e.g. 2026-12-24T17:33:26Z.",
+    );
   const increaseText = v["price-increase"];
   const increase = increaseText === undefined ? 0 : Number(increaseText);
   if (!/^\d+(\.\d+)?$/.test(increaseText ?? "0") || increase > 500)
@@ -1705,10 +1807,29 @@ async function runTransfersCommand(
     io.stderr(`Cannot read market file: ${errorMessage(err)}\n`);
     return EXIT_USAGE;
   }
-  const now = (io.now ?? (() => new Date()))().getTime();
+  const clock = (io.now ?? (() => new Date()))().getTime();
+  const now = asOfMs ?? clock;
+  // Defaults depend on the market: a real market gets the provider's 15-minute
+  // freshness, excludes stale quotes and uses per-card reads; explicit options win.
+  const realMarket =
+    typeof raw === "object" && raw !== null && (raw as { synthetic?: unknown }).synthetic === false;
+  const maxPriceAgeHours =
+    ageGiven ?? (realMarket ? REAL_MARKET_DEFAULTS.maxPriceAgeHours : DEFAULT_MAX_PRICE_AGE_HOURS);
+  const stale: "flag" | "exclude" =
+    v.stale === "flag" || v.stale === "exclude"
+      ? v.stale
+      : realMarket
+        ? REAL_MARKET_DEFAULTS.stale
+        : "flag";
+  const quoteQuality: QuoteQuality =
+    v.quotes === "any" || v.quotes === "per-card"
+      ? v.quotes
+      : realMarket
+        ? REAL_MARKET_DEFAULTS.quoteQuality
+        : "any";
   const selected = selectMarket(
     raw,
-    { platform, maxPriceAgeHours, stale, nowEpochMs: now },
+    { platform, maxPriceAgeHours, stale, nowEpochMs: now, quoteQuality, special },
     {
       resourceIds: new Set(prepared.snapshot.players.map((p) => p.resourceId)),
       assetIds: new Set(prepared.snapshot.players.map((p) => p.assetId)),
@@ -1719,6 +1840,31 @@ async function runTransfersCommand(
     return EXIT_USAGE;
   }
   const market = selected.market;
+  const report = {
+    maxPriceAgeHours,
+    stale,
+    quoteQuality,
+    special,
+    asOf: asOfMs === undefined ? null : new Date(asOfMs).toISOString(),
+  } as const;
+  if (!market.synthetic && market.accepted.length === 0) {
+    const why = [
+      `${String(market.excludedStale)} with quotes older than ${String(maxPriceAgeHours)} h` +
+        ` as of ${new Date(now).toISOString()}`,
+      `${String(market.excludedInexact)} priced only by a players-list price (per-card policy)`,
+      `${String(market.excludedSpecial)} with an unresolved special chemistry type`,
+      `${String(market.rejected.length)} rejected`,
+      `${String(market.otherPlatform)} priced for another platform`,
+      `${String(market.alreadyOwned.length)} already owned`,
+    ];
+    io.stderr(
+      `No usable real-market candidates on ${platform}: ${why.join("; ")}.\n` +
+        "Nothing was planned: stale or demonstration prices are never used instead.\n" +
+        "Import fresh quotes, or for offline research give --as-of <time>, a longer\n" +
+        "--max-price-age, or --stale flag (reported as such).\n",
+    );
+    return EXIT_NO_CANDIDATES;
+  }
   const mode: ScoringMode = prepared.scoreSource === "rating" ? "baseline" : prepared.scoreSource;
   const inferred =
     mode === "enhanced-experimental" && prepared.reference
@@ -1758,6 +1904,13 @@ async function runTransfersCommand(
             rejected: market.rejected,
             otherPlatform: market.otherPlatform,
             excludedStale: market.excludedStale,
+            excludedInexact: market.excludedInexact,
+            excludedSpecial: market.excludedSpecial,
+            quoteQuality,
+            special,
+            maxPriceAgeHours,
+            stalePolicy: stale,
+            asOf: asOfMs === undefined ? null : new Date(asOfMs).toISOString(),
             alreadyOwned: market.alreadyOwned,
           },
           candidates: Object.fromEntries(
@@ -1776,8 +1929,8 @@ async function runTransfersCommand(
     const owned = new Map<number, OwnedPlayer>(prepared.snapshot.players.map((p) => [p.itemId, p]));
     io.stdout(
       run.kind === "plan"
-        ? formatTransfers(run, market, owned, maxPriceAgeHours)
-        : formatFrontier(run, market),
+        ? formatTransfers(run, market, owned, report)
+        : formatFrontier(run, market, report),
     );
   }
   const status =
